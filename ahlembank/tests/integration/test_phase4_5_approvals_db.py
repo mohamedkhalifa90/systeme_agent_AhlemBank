@@ -243,7 +243,13 @@ def _seed_approval_data(session: Session):
     }
 
 
-def _client_for(db_session: Session, user: User, customer: Customer | None, role: RoleName):
+def _client_for(
+    db_session: Session,
+    user: User,
+    customer: Customer | None,
+    role: RoleName,
+    raise_server_exceptions: bool = True,
+):
     app = create_app()
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[get_current_user] = lambda: CurrentUserContext(
@@ -252,7 +258,7 @@ def _client_for(db_session: Session, user: User, customer: Customer | None, role
         pdi=customer.pdi if customer else None,
         customer_id=customer.id if customer else None,
     )
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def _admin_client(db_session: Session, user: User) -> TestClient:
@@ -432,7 +438,16 @@ def test_approval_decision_rolls_back_on_failure_pg(
     db_session: Session, monkeypatch
 ) -> None:
     data = _seed_approval_data(db_session)
-    admin = _admin_client(db_session, data["admin_user"])
+    # ServerErrorMiddleware sends the 500 response then re-raises; keep the
+    # exception inside the test client so the HTTP contract and rolled-back
+    # database state can both be asserted.
+    admin = _client_for(
+        db_session,
+        data["admin_user"],
+        None,
+        RoleName.BANKING_ADMIN,
+        raise_server_exceptions=False,
+    )
 
     original_record = AuditRepository.record
 
