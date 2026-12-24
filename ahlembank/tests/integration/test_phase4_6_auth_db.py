@@ -324,7 +324,10 @@ def test_refresh_token_reuse_revokes_all_tokens_pg(
         )
     )
     assert active == 0
-    assert _audit_count(db_session, "REFRESH_TOKEN_REUSE_DETECTED") == 1
+    # Two DISTINCT revoked tokens were replayed in this scenario: the rotated
+    # token A (rejected once) and the containment-revoked token B (rejected
+    # once). Each replay is a separate security event and is audited as such.
+    assert _audit_count(db_session, "REFRESH_TOKEN_REUSE_DETECTED") == 2
 
 
 def test_invalid_refresh_token_rejected_pg(db_session: Session, auth_env) -> None:
@@ -386,6 +389,7 @@ def test_expired_and_tampered_access_tokens_rejected_pg(
             "iat": now - timedelta(hours=1),
             "exp": now - timedelta(minutes=1),
             "type": "access",
+            "jti": str(uuid.uuid4()),
         },
         JWT_TEST_SECRET,
         algorithm="HS256",

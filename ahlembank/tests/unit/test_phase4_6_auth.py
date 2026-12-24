@@ -59,6 +59,17 @@ def test_access_token_roundtrip_contains_phase2_claims() -> None:
     assert "balance" not in claims and "transactions" not in claims
 
 
+def test_access_tokens_are_unique_via_jti() -> None:
+    """Two tokens issued in the same second must still differ (refresh safety)."""
+    kwargs = dict(user_id=uuid.uuid4(), role="BANKING_CLIENT", pdi=None)
+    first, _ = jwt_handler.create_access_token(settings=_settings(), **kwargs)
+    second, _ = jwt_handler.create_access_token(settings=_settings(), **kwargs)
+    assert first != second
+    first_claims = jwt_handler.decode_access_token(first, _settings())
+    second_claims = jwt_handler.decode_access_token(second, _settings())
+    assert first_claims["jti"] != second_claims["jti"]
+
+
 def test_access_token_without_pdi_still_valid() -> None:
     token, _ = jwt_handler.create_access_token(
         user_id=uuid.uuid4(), role="BANKING_ADMIN", pdi=None, settings=_settings()
@@ -106,6 +117,8 @@ def test_missing_required_claims_and_wrong_type_rejected() -> None:
         "aud": "AhlemBank-API",
         "iat": now,
         "exp": now + timedelta(minutes=5),
+        "type": "access",
+        "jti": str(uuid.uuid4()),
     }
     for mutate in (
         lambda c: c.pop("sub"),
@@ -130,6 +143,7 @@ def test_non_uuid_subject_rejected() -> None:
             "iat": now,
             "exp": now + timedelta(minutes=5),
             "type": "access",
+            "jti": str(uuid.uuid4()),
         },
         SECRET,
         algorithm="HS256",

@@ -45,6 +45,9 @@ def create_access_token(
         "iat": now,
         "exp": now + timedelta(seconds=expires_in),
         "type": _ACCESS_TOKEN_TYPE,
+        # Unique token identifier: guarantees distinct tokens even when two
+        # are issued within the same second (identical iat/exp/claims).
+        "jti": str(uuid.uuid4()),
     }
     if pdi is not None:
         claims["pdi"] = pdi
@@ -68,7 +71,7 @@ def decode_access_token(token: str, settings: Settings) -> dict[str, Any]:
             algorithms=[settings.JWT_ALGORITHM],
             issuer=settings.JWT_ISSUER,
             audience=settings.JWT_AUDIENCE,
-            options={"require": ["sub", "role", "iat", "exp", "type"]},
+            options={"require": ["sub", "role", "iat", "exp", "type", "jti"]},
         )
     except PyJWTError as exc:
         raise UnauthorizedError("Invalid or expired access token.") from exc
