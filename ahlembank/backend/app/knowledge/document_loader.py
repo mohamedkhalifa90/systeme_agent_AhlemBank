@@ -1,0 +1,1 @@
+"""Policy document loader placeholder."""

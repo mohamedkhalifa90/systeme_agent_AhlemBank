@@ -1,0 +1,5 @@
+# AhlemBank — Local Development Docker Compose (Placeholder)
+# Service definitions will be configured in Phase 3 (Database Design & Backend Foundation)
+# and later phases. Keep infrastructure minimal during initial scaffolding.
+
+services: {}

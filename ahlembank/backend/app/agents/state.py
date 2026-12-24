@@ -1,0 +1,1 @@
+"""Shared LangGraph BankingState placeholder."""

@@ -1,0 +1,75 @@
+"""AhlemBank Backend — FastAPI application initialization (Phase 4.1).
+
+Modular monolith entrypoint configuring:
+- Environment-driven settings (Pydantic Settings)
+- Application logging
+- CORS from environment variables
+- OpenAPI / Swagger / ReDoc (enabled in development environments only)
+- Centralized exception handling
+- Root health checks (/health, /health/db)
+- Versioned API router (/api/v1)
+"""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.error_handlers import register_exception_handlers
+from app.api.router import api_router
+from app.api.routes.health import router as health_router
+from app.core.config import get_settings
+from app.core.constants import OPENAPI_TAGS
+from app.core.database import reset_engine
+from app.core.logging import configure_logging
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Manage application startup and shutdown resources."""
+    yield
+    reset_engine()
+
+
+def create_app() -> FastAPI:
+    """Create and configure the AhlemBank FastAPI application."""
+    settings = get_settings()
+    configure_logging(settings.LOG_LEVEL)
+
+    docs_url = "/docs" if settings.is_development else None
+    redoc_url = "/redoc" if settings.is_development else None
+    openapi_url = "/openapi.json" if settings.is_development else None
+
+    application = FastAPI(
+        title=settings.APP_NAME,
+        version=settings.APP_VERSION,
+        debug=settings.APP_DEBUG,
+        openapi_tags=OPENAPI_TAGS,
+        docs_url=docs_url,
+        redoc_url=redoc_url,
+        openapi_url=openapi_url,
+        lifespan=lifespan,
+    )
+
+    if settings.cors_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    register_exception_handlers(application)
+
+    # Root liveness/readiness probes (unversioned)
+    application.include_router(health_router)
+
+    # Versioned API routes (/api/v1/...)
+    application.include_router(api_router, prefix=settings.API_V1_PREFIX)
+
+    return application
+
+
+app = create_app()

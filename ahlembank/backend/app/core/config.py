@@ -1,0 +1,108 @@
+"""Application configuration powered by environment variables."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
+
+from app.core.constants import API_V1_PREFIX, APP_VERSION
+
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+_ROOT_DIR = _BACKEND_DIR.parent
+
+
+class Settings(BaseSettings):
+    """Typed runtime settings loaded from environment variables / .env files."""
+
+    model_config = SettingsConfigDict(
+        env_file=(str(_ROOT_DIR / ".env"), str(_BACKEND_DIR / ".env")),
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    # Application
+    APP_NAME: str = "AhlemBank API"
+    APP_VERSION: str = APP_VERSION
+    APP_ENV: str = "development"
+    APP_DEBUG: bool = False
+    APP_HOST: str = "127.0.0.1"
+    APP_PORT: int = 8000
+    API_V1_PREFIX: str = API_V1_PREFIX
+    LOG_LEVEL: str = "INFO"
+
+    # Frontend URLs / CORS
+    CLIENT_APP_URL: str | None = None
+    ADMIN_APP_URL: str | None = None
+    ALLOWED_ORIGINS: str | None = None
+
+    # PostgreSQL (source of truth) — no hardcoded credentials
+    POSTGRES_HOST: str | None = None
+    POSTGRES_PORT: int = 5432
+    POSTGRES_DB: str | None = None
+    POSTGRES_USER: str | None = None
+    POSTGRES_PASSWORD: str | None = Field(default=None, repr=False)
+    DATABASE_URL: str | None = Field(default=None, repr=False)
+
+    # SQLAlchemy pool / logging options
+    DB_ECHO: bool = False
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+
+    @model_validator(mode="after")
+    def assemble_database_url(self) -> "Settings":
+        """Build DATABASE_URL from individual POSTGRES_* variables if omitted."""
+        if not self.DATABASE_URL and all(
+            [
+                self.POSTGRES_HOST,
+                self.POSTGRES_DB,
+                self.POSTGRES_USER,
+                self.POSTGRES_PASSWORD is not None,
+            ]
+        ):
+            self.DATABASE_URL = URL.create(
+                drivername="postgresql+psycopg",
+                username=self.POSTGRES_USER,
+                password=self.POSTGRES_PASSWORD,
+                host=self.POSTGRES_HOST,
+                port=self.POSTGRES_PORT,
+                database=self.POSTGRES_DB,
+            ).render_as_string(hide_password=False)
+        return self
+
+    @property
+    def is_development(self) -> bool:
+        """Return True when running in local/development/test environments."""
+        return self.APP_ENV.strip().lower() in {"development", "dev", "local", "test"}
+
+    @property
+    def cors_origins(self) -> list[str]:
+        """Parse allowed CORS origins from ALLOWED_ORIGINS or frontend URLs."""
+        if self.ALLOWED_ORIGINS is not None:
+            return [
+                origin.strip()
+                for origin in self.ALLOWED_ORIGINS.split(",")
+                if origin.strip()
+            ]
+        return [
+            url.strip()
+            for url in (self.CLIENT_APP_URL, self.ADMIN_APP_URL)
+            if url and url.strip()
+        ]
+
+    def require_database_url(self) -> str:
+        """Return the configured database URL or raise a clear configuration error."""
+        if not self.DATABASE_URL:
+            raise RuntimeError(
+                "Database URL is not configured. Set DATABASE_URL or POSTGRES_HOST, "
+                "POSTGRES_DB, POSTGRES_USER, and POSTGRES_PASSWORD in your environment or .env file."
+            )
+        return self.DATABASE_URL
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()

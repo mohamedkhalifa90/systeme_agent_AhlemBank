@@ -1,0 +1,1 @@
+"""Approvals domain schemas placeholder."""
