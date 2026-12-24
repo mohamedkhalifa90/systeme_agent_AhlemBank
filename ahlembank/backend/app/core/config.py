@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 5
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 60
 
+    # Banking MCP Server (Phase 5.5) — URL of the Streamable HTTP endpoint.
+    # No default: the MCP client fails closed when unset.
+    MCP_SERVER_URL: str | None = None
+    MCP_CLIENT_TIMEOUT_SECONDS: float = 10.0
+
     @model_validator(mode="after")
     def assemble_database_url(self) -> "Settings":
         """Build DATABASE_URL from individual POSTGRES_* variables if omitted."""
