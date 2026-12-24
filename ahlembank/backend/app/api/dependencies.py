@@ -52,17 +52,33 @@ def get_current_customer_id(
     return current_user.customer_id
 
 
+def get_current_banking_admin(
+    current_user: Annotated[CurrentUserContext, Depends(get_current_user)],
+) -> CurrentUserContext:
+    """Return the authenticated Banking Administrator context.
+
+    Only BANKING_ADMIN may perform banking approval operations. BANKING_CLIENT
+    and SYSTEM_ADMIN are denied; identity always comes from the verified context.
+    """
+    if current_user.role != RoleName.BANKING_ADMIN.value:
+        raise ForbiddenError("Access is restricted to banking administrators.")
+    return current_user
+
+
 DbSession = Annotated[Session, Depends(get_db)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
 CurrentUser = Annotated[CurrentUserContext, Depends(get_current_user)]
 CurrentCustomerId = Annotated[uuid.UUID, Depends(get_current_customer_id)]
+CurrentBankingAdmin = Annotated[CurrentUserContext, Depends(get_current_banking_admin)]
 
 __all__ = [
     "AppSettings",
+    "CurrentBankingAdmin",
     "CurrentCustomerId",
     "CurrentUser",
     "CurrentUserContext",
     "DbSession",
+    "get_current_banking_admin",
     "get_current_customer_id",
     "get_current_user",
     "get_db",

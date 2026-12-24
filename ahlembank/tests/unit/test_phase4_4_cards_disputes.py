@@ -440,8 +440,13 @@ def test_disputes_validation_ownership_and_duplicate_prevention(monkeypatch) -> 
     assert "description" not in disp_events[0]["details"]
 
 
-def test_no_approval_execution_endpoints_exist_yet() -> None:
-    """Phase 4.4 must not expose approval/rejection/refund endpoints (Phase 4.5)."""
+def test_no_direct_execution_or_refund_endpoints_exist() -> None:
+    """Sensitive execution/refund operations must remain behind Phase 4.5 approvals."""
     app = create_app()
     paths = set(app.openapi()["paths"].keys())
-    assert not any(p.startswith("/api/v1/approvals") for p in paths)
+    forbidden_fragments = ("/refund", "/adjustment", "/execute", "/block", "/unblock")
+    assert not any(
+        fragment in path
+        for path in paths
+        for fragment in forbidden_fragments
+    )

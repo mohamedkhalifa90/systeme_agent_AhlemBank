@@ -58,7 +58,7 @@ def test_banking_domain_routers_configured_without_fake_endpoints() -> None:
         "transfers": ("/transfers", "Transfers", True),
         "cards": ("/cards", "Cards", True),
         "disputes": ("/disputes", "Disputes", True),
-        "approvals": ("/approvals", "Approvals", False),
+        "approvals": ("/approvals", "Approvals", True),
         "audit": ("/audit", "Audit", False),
     }
     for domain, (prefix, tag, has_routes) in expected.items():
