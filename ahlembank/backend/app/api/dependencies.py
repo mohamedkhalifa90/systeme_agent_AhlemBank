@@ -50,15 +50,12 @@ def get_token_claims(
     return decode_access_token(credentials.credentials, settings)
 
 
-def get_current_user(
-    claims: Annotated[dict[str, Any], Depends(get_token_claims)],
-    db: Annotated[Session, Depends(get_db)],
-) -> CurrentUserContext:
-    """Resolve the authenticated actor from verified JWT claims.
+def resolve_current_user_context(claims: dict[str, Any], db: Session) -> CurrentUserContext:
+    """Build the authenticated actor context from verified JWT claims.
 
-    Loads the user from the database (source of truth for role and customer)
-    and rejects inactive or unknown accounts. Fails closed with
-    UnauthorizedError.
+    Framework-agnostic core shared by the FastAPI dependency and the MCP
+    server: loads the user (source of truth for role and customer) and rejects
+    unknown or inactive accounts. Fails closed with UnauthorizedError.
     """
     try:
         user_id = uuid.UUID(str(claims["sub"]))
@@ -77,6 +74,17 @@ def get_current_user(
         pdi=pdi,
         customer_id=customer_id,
     )
+
+
+def get_current_user(
+    claims: Annotated[dict[str, Any], Depends(get_token_claims)],
+    db: Annotated[Session, Depends(get_db)],
+) -> CurrentUserContext:
+    """Resolve the authenticated actor from verified JWT claims.
+
+    Delegates to resolve_current_user_context after token verification.
+    """
+    return resolve_current_user_context(claims, db)
 
 
 def get_current_customer_id(
@@ -126,4 +134,5 @@ __all__ = [
     "get_db",
     "get_settings",
     "get_token_claims",
+    "resolve_current_user_context",
 ]

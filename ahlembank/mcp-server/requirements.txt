@@ -1,0 +1,10 @@
+# AhlemBank MCP Server — Phase 5.2 dependencies
+# Install order: create venv, then `pip install -r requirements.txt`
+# The editable backend install provides app.* (services, models, JWT, DB config).
+
+mcp==2.3.0
+-e ../backend
+
+# Testing
+pytest>=8.3.0,<9.0.0
+httpx>=0.27.0,<1.0.0
