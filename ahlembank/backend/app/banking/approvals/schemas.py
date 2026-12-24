@@ -51,10 +51,12 @@ class ApprovalFilterParams(BaseModel):
 
 
 class ApprovalQueueItemResponse(ApiSchema):
-    """Unified queue item for a CardRequest or Dispute awaiting/administered decision.
+    """Unified queue item for a CardRequest or Dispute awaiting/decided request.
 
-    ``id`` is the underlying CardRequest or Dispute identifier used as the
-    ``approval_id`` path parameter. ``Approval`` rows remain decision records.
+    ``id`` is the underlying CardRequest or Dispute identifier exposed as the
+    ``target_id`` path parameter — it is NOT an ``Approval`` row ID.
+    ``Approval`` rows remain immutable decision records created only when an
+    administrator approves or rejects.
     """
 
     id: uuid.UUID
@@ -126,7 +128,11 @@ class DisputeApprovalDetail(ApiSchema):
 
 
 class ApprovalDecisionResponse(ApiSchema):
-    """Persisted Approval decision record."""
+    """Persisted Approval decision record.
+
+    ``approval_version`` is fixed at 1: each target accepts exactly one
+    administrative decision, and repeat decisions are rejected with 409.
+    """
 
     id: uuid.UUID
     reviewer_id: uuid.UUID

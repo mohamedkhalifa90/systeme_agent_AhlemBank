@@ -612,7 +612,7 @@ def test_concurrent_admin_decisions_have_exactly_one_winner_pg(
                 session, ApprovalRepository(session), AuditRepository(session)
             )
             results[key] = service.approve(
-                approval_id=data["request"].id,
+                target_id=data["request"].id,
                 reviewer_user_id=reviewer_id,
             )
         except Exception as exc:  # noqa: BLE001 - capture race outcome

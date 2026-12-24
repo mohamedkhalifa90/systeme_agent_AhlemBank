@@ -233,11 +233,11 @@ class _InMemoryStore:
                 start = (page - 1) * page_size
                 return filtered[start : start + page_size], len(filtered)
 
-            def get_target_kinds(self, approval_id):
+            def get_target_kinds(self, target_id):
                 kinds = []
-                if any(r.id == approval_id for r in store.card_requests):
+                if any(r.id == target_id for r in store.card_requests):
                     kinds.append(CARD_REQUEST_KIND)
-                if any(d.id == approval_id for d in store.disputes):
+                if any(d.id == target_id for d in store.disputes):
                     kinds.append(DISPUTE_KIND)
                 return kinds
 

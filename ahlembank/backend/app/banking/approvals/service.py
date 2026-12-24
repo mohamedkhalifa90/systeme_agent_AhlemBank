@@ -106,24 +106,31 @@ class ApprovalService:
             total_pages=total_pages,
         )
 
-    def get_approval(self, approval_id: uuid.UUID) -> ApprovalDetailResponse:
+    def get_target(self, target_id: uuid.UUID) -> ApprovalDetailResponse:
         """Return administrative detail for one approval target."""
-        kind = self._resolve_target_kind(approval_id)
-        entity = self._get_target_entity(kind, approval_id)
-        approvals = self._repository.get_approvals_for_target(kind, approval_id)
+        kind = self._resolve_target_kind(target_id)
+        entity = self._get_target_entity(kind, target_id)
+        approvals = self._repository.get_approvals_for_target(kind, target_id)
         return self._build_detail(kind, entity, approvals)
 
     def approve(
         self,
         *,
-        approval_id: uuid.UUID,
+        target_id: uuid.UUID,
         reviewer_user_id: uuid.UUID,
         comment: str | None = None,
     ) -> ApprovalDecisionResponse:
-        """Approve a pending card request or dispute and apply its simulated effect."""
+        """Approve a pending card request or dispute and apply its simulated effect.
+
+        Approval executes the request directly: CardRequest transitions to
+        EXECUTED and Dispute to REGISTERED. The intermediate APPROVED enum
+        values are intentionally skipped because each model documents approval
+        as the gate *before* execution/registration. No refund, balance, or
+        transaction mutation is performed for disputes.
+        """
         normalized_comment = (comment or "").strip() or None
         try:
-            target = self._lock_pending_target(approval_id)
+            target = self._lock_pending_target(target_id)
             now = _utc_now()
 
             if target.kind == CARD_REQUEST_KIND:
@@ -222,7 +229,7 @@ class ApprovalService:
     def reject(
         self,
         *,
-        approval_id: uuid.UUID,
+        target_id: uuid.UUID,
         reviewer_user_id: uuid.UUID,
         comment: str,
     ) -> ApprovalDecisionResponse:
@@ -232,7 +239,7 @@ class ApprovalService:
             raise ValidationError("Rejection comment is required.")
 
         try:
-            target = self._lock_pending_target(approval_id)
+            target = self._lock_pending_target(target_id)
             now = _utc_now()
 
             if target.kind == CARD_REQUEST_KIND:
@@ -314,11 +321,11 @@ class ApprovalService:
         self._db.refresh(approval)
         return ApprovalDecisionResponse.model_validate(approval)
 
-    def _lock_pending_target(self, approval_id: uuid.UUID) -> _LockedTarget:
+    def _lock_pending_target(self, target_id: uuid.UUID) -> _LockedTarget:
         """Resolve and lock the pending approval target, revalidating its state."""
-        kind = self._resolve_target_kind(approval_id)
+        kind = self._resolve_target_kind(target_id)
         if kind == CARD_REQUEST_KIND:
-            card_request = self._repository.get_card_request_for_update(approval_id)
+            card_request = self._repository.get_card_request_for_update(target_id)
             if card_request is None:
                 raise NotFoundError("Card request not found.")
             if card_request.status != CardRequestStatus.PENDING_ADMIN_APPROVAL:
@@ -328,15 +335,15 @@ class ApprovalService:
                 raise NotFoundError("Card not found.")
             return _LockedTarget(kind=kind, card_request=card_request, card=card)
 
-        dispute = self._repository.get_dispute_for_update(approval_id)
+        dispute = self._repository.get_dispute_for_update(target_id)
         if dispute is None:
             raise NotFoundError("Dispute not found.")
         if dispute.status != DisputeStatus.PENDING_ADMIN_APPROVAL:
             raise ConflictError("Approval request is not pending.")
         return _LockedTarget(kind=kind, dispute=dispute)
 
-    def _resolve_target_kind(self, approval_id: uuid.UUID) -> str:
-        kinds = self._repository.get_target_kinds(approval_id)
+    def _resolve_target_kind(self, target_id: uuid.UUID) -> str:
+        kinds = self._repository.get_target_kinds(target_id)
         if not kinds:
             raise NotFoundError("Approval request not found.")
         if len(kinds) > 1:
@@ -364,6 +371,12 @@ class ApprovalService:
         card_request_id: uuid.UUID | None = None,
         dispute_id: uuid.UUID | None = None,
     ) -> Approval:
+        """Persist one immutable Approval decision record.
+
+        ``approval_version`` is fixed at 1: repeat decisions are prevented
+        upstream by the pending-status revalidation under row lock (409), so
+        versioning is not exercised by the current single-decision lifecycle.
+        """
         approval = Approval(
             reviewer_id=reviewer_user_id,
             card_request_id=card_request_id,

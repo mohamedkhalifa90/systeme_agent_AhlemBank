@@ -123,14 +123,14 @@ class ApprovalRepository:
                 items.append((mapping["kind"], entity))
         return items, total
 
-    def get_target_kinds(self, approval_id: uuid.UUID) -> list[str]:
-        """Return whether the approval identifier matches card request and/or dispute rows."""
+    def get_target_kinds(self, target_id: uuid.UUID) -> list[str]:
+        """Return whether the target identifier matches card request and/or dispute rows."""
         stmt = union_all(
             select(literal(CARD_REQUEST_KIND).label("kind")).where(
-                CardRequest.id == approval_id
+                CardRequest.id == target_id
             ),
             select(literal(DISPUTE_KIND).label("kind")).where(
-                Dispute.id == approval_id
+                Dispute.id == target_id
             ),
         )
         return list(self._db.scalars(stmt).all())

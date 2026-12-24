@@ -70,52 +70,52 @@ def list_approvals(
 
 
 @router.get(
-    "/{approval_id}",
+    "/{target_id}",
     response_model=ApprovalDetailResponse,
     responses=_ITEM_RESPONSES,
 )
-def get_approval(
-    approval_id: uuid.UUID,
+def get_approval_target(
+    target_id: uuid.UUID,
     db: DbSession,
     _admin: CurrentBankingAdmin,
 ) -> ApprovalDetailResponse:
-    """Retrieve administrative detail for one card request or dispute."""
-    return _get_service(db).get_approval(approval_id)
+    """Retrieve administrative detail for one card request or dispute target."""
+    return _get_service(db).get_target(target_id)
 
 
 @router.post(
-    "/{approval_id}/approve",
+    "/{target_id}/approve",
     response_model=ApprovalDecisionResponse,
     responses=_DECISION_RESPONSES,
 )
-def approve_approval(
-    approval_id: uuid.UUID,
+def approve_approval_target(
+    target_id: uuid.UUID,
     db: DbSession,
     admin: CurrentBankingAdmin,
     payload: ApprovalApproveRequest | None = None,
 ) -> ApprovalDecisionResponse:
     """Approve a pending card request or dispute as the authenticated admin."""
     return _get_service(db).approve(
-        approval_id=approval_id,
+        target_id=target_id,
         reviewer_user_id=admin.user_id,
         comment=payload.comment if payload else None,
     )
 
 
 @router.post(
-    "/{approval_id}/reject",
+    "/{target_id}/reject",
     response_model=ApprovalDecisionResponse,
     responses=_DECISION_RESPONSES,
 )
-def reject_approval(
-    approval_id: uuid.UUID,
+def reject_approval_target(
+    target_id: uuid.UUID,
     payload: ApprovalRejectRequest,
     db: DbSession,
     admin: CurrentBankingAdmin,
 ) -> ApprovalDecisionResponse:
     """Reject a pending card request or dispute; a reason is required."""
     return _get_service(db).reject(
-        approval_id=approval_id,
+        target_id=target_id,
         reviewer_user_id=admin.user_id,
         comment=payload.comment,
     )
