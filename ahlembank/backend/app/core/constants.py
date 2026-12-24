@@ -10,6 +10,7 @@ TRANSFER_CONFIRMATION_TTL_MINUTES = 15
 OPENAPI_TAGS: list[dict[str, str]] = [
     {"name": "Health", "description": "Service liveness and database readiness checks."},
     {"name": "System", "description": "Non-sensitive API status and version information."},
+    {"name": "Auth", "description": "JWT login, refresh-token rotation, and logout endpoints."},
     {"name": "Accounts", "description": "Retail bank account consultation endpoints."},
     {"name": "Transactions", "description": "Transaction history consultation endpoints."},
     {"name": "Beneficiaries", "description": "Saved transfer beneficiary management endpoints."},

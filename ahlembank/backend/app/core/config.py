@@ -51,6 +51,16 @@ class Settings(BaseSettings):
     DB_POOL_SIZE: int = 5
     DB_MAX_OVERFLOW: int = 10
 
+    # JWT authentication (Phase 4.6) — secret must come from the environment
+    JWT_SECRET_KEY: str | None = Field(default=None, repr=False)
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ISSUER: str = "AhlemBank"
+    JWT_AUDIENCE: str = "AhlemBank-API"
+    ACCESS_TOKEN_TTL_SECONDS: int = 900
+    REFRESH_TOKEN_TTL_SECONDS: int = 60 * 60 * 24 * 30
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 5
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 60
+
     @model_validator(mode="after")
     def assemble_database_url(self) -> "Settings":
         """Build DATABASE_URL from individual POSTGRES_* variables if omitted."""

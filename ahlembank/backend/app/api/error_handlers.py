@@ -13,6 +13,7 @@ from app.core.exceptions import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    RateLimitError,
     ServiceUnavailableError,
     UnauthorizedError,
     ValidationError,
@@ -26,6 +27,7 @@ _EXCEPTION_STATUS_MAP: dict[type[AppException], int] = {
     ValidationError: status.HTTP_422_UNPROCESSABLE_CONTENT,
     UnauthorizedError: status.HTTP_401_UNAUTHORIZED,
     ForbiddenError: status.HTTP_403_FORBIDDEN,
+    RateLimitError: status.HTTP_429_TOO_MANY_REQUESTS,
     ServiceUnavailableError: status.HTTP_503_SERVICE_UNAVAILABLE,
 }
 

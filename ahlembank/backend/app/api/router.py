@@ -7,6 +7,7 @@ and domain routers remain decoupled.
 from fastapi import APIRouter
 
 from app.api.routes.system import router as system_router
+from app.identity.router import router as auth_router
 from app.banking.accounts.router import router as accounts_router
 from app.banking.approvals.router import router as approvals_router
 from app.banking.audit.router import router as audit_router
@@ -22,6 +23,7 @@ api_router = APIRouter()
 
 # Core system routes
 api_router.include_router(system_router)
+api_router.include_router(auth_router)
 
 # Banking domain routers
 api_router.include_router(accounts_router)

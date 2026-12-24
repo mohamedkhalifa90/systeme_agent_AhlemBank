@@ -56,6 +56,12 @@ class ForbiddenError(AppException):
     code = "FORBIDDEN"
 
 
+class RateLimitError(AppException):
+    """Raised when an actor exceeds an allowed rate of operations."""
+
+    code = "RATE_LIMITED"
+
+
 class ServiceUnavailableError(AppException):
     """Raised when a required backing dependency is temporarily unavailable."""
 
