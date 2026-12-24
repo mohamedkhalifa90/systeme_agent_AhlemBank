@@ -54,13 +54,14 @@ def test_all_readonly_tools_registered_with_hint():
         assert getattr(ann, "read_only_hint", None) is True, name
 
 
-def test_no_mutating_tools_registered():
+def test_no_forbidden_tools_registered():
+    """Phase 5.4 allows the six approved customer mutations; transfer
+    confirmation and all administrative decisions must never be exposed."""
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     forbidden = {
-        "prepare_transfer", "confirm_transfer", "cancel_transfer",
-        "create_beneficiary", "delete_beneficiary",
-        "create_card_request", "block_card", "unblock_card",
-        "create_dispute", "approve", "reject",
+        "confirm_transfer", "execute_transfer",
+        "approve_card_request", "reject_card_request",
+        "approve_dispute", "reject_dispute",
         "approvals_approve", "approvals_reject",
     }
     assert names.isdisjoint(forbidden)

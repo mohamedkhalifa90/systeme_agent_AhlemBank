@@ -18,16 +18,12 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import AppException
 from app.identity.models import RoleName
 
-from banking_mcp.context import get_auth_context
+from banking_mcp.context import AuthContext, get_auth_context
 from banking_mcp.db import session_scope
 
 
-def require_customer_id() -> uuid.UUID:
-    """Return the authenticated retail customer's ID or fail closed.
-
-    Mirrors get_current_customer_id in app.api.dependencies: only
-    BANKING_CLIENT users with a linked customer may use customer tools.
-    """
+def _require_customer_ctx() -> AuthContext:
+    """Return the AuthContext for a retail customer or fail closed."""
     try:
         ctx = get_auth_context()
     except PermissionError as exc:
@@ -36,7 +32,16 @@ def require_customer_id() -> uuid.UUID:
         raise ToolError(
             "Access is restricted to authenticated retail customers."
         )
-    return ctx.customer_id
+    return ctx
+
+
+def require_customer_id() -> uuid.UUID:
+    """Return the authenticated retail customer's ID or fail closed.
+
+    Mirrors get_current_customer_id in app.api.dependencies: only
+    BANKING_CLIENT users with a linked customer may use customer tools.
+    """
+    return _require_customer_ctx().customer_id  # type: ignore[return-value]
 
 
 @contextmanager
@@ -50,6 +55,23 @@ def customer_db() -> Iterator[tuple[Session, uuid.UUID]]:
     try:
         with session_scope() as db:
             yield db, customer_id
+    except AppException as exc:
+        raise ToolError(exc.message) from exc
+    except ValidationError as exc:
+        raise ToolError(_format_validation_error(exc)) from exc
+
+
+@contextmanager
+def customer_actor_db() -> Iterator[tuple[Session, uuid.UUID, uuid.UUID]]:
+    """Yield (db session, customer_id, actor_user_id) for state-changing tools.
+
+    actor_user_id is the authenticated user — used by backend services for
+    audit attribution. Never accepted as a tool argument.
+    """
+    ctx = _require_customer_ctx()
+    try:
+        with session_scope() as db:
+            yield db, ctx.customer_id, ctx.user_id  # type: ignore[misc]
     except AppException as exc:
         raise ToolError(exc.message) from exc
     except ValidationError as exc:

@@ -77,6 +77,14 @@ class CardService:
             if card is None:
                 raise NotFoundError("Card not found.")
 
+            # Only one pending request per card — checked before status rules
+            # so a pending BLOCK on an ACTIVE card correctly blocks a
+            # subsequent UNBLOCK (and vice versa) with a pending conflict.
+            if self._repository.has_open_request(card.id):
+                raise ConflictError(
+                    "A pending card request already exists for this card."
+                )
+
             if (
                 payload.request_type == CardRequestType.BLOCK
                 and card.status == CardStatus.BLOCKED
@@ -88,11 +96,6 @@ class CardService:
                 and card.status == CardStatus.ACTIVE
             ):
                 raise ConflictError("Card is already active.")
-
-            if self._repository.has_open_request(card.id):
-                raise ConflictError(
-                    "A pending card request already exists for this card."
-                )
 
             card_request = CardRequest(
                 card_id=card.id,
