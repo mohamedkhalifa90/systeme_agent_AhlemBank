@@ -66,6 +66,10 @@ class Settings(BaseSettings):
     MCP_SERVER_URL: str | None = None
     MCP_CLIENT_TIMEOUT_SECONDS: float = 10.0
 
+    # LangGraph agent checkpointing (Phase 6.2) — "memory" (dev/tests) or
+    # "postgres" (durable, uses DATABASE_URL; tables owned by LangGraph).
+    AGENT_CHECKPOINT_BACKEND: str = "memory"
+
     @model_validator(mode="after")
     def assemble_database_url(self) -> "Settings":
         """Build DATABASE_URL from individual POSTGRES_* variables if omitted."""
