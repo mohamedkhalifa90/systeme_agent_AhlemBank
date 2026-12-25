@@ -1,0 +1,491 @@
+"""Phase 6.4 unit tests — Account Intelligence Agent.
+
+Fakes for Groq LLM and MCP client; no live APIs, DB, or credentials.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+BACKEND_DIR = Path(__file__).resolve().parents[2] / "backend"
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.agents.account_intelligence.agent import AccountIntelligenceAgent
+from app.agents.account_intelligence.nodes import (
+    build_account_intelligence_graph,
+)
+from app.agents.account_intelligence.tools import (
+    TOOL_ARG_SPECS,
+    MissingToolArguments,
+    validate_tool_call,
+)
+from app.agents.auth import (
+    AgentAuthContext,
+    reset_agent_auth_context,
+    set_agent_auth_context,
+)
+from app.agents.llm import LLMResponseError, LLMUnavailableError
+from app.agents.mcp_adapter import AgentMcpToolAdapter
+from app.agents.mcp_tools import READ_ONLY_TOOL_NAMES, WRITE_TOOL_NAMES
+from app.agents.state import WorkflowStatus, assert_state_safe
+from app.core.exceptions import (
+    ForbiddenError,
+    UnauthorizedError,
+    ValidationError,
+)
+from app.mcp.client import McpAuthError, McpToolError, McpUnavailableError
+
+ACC_ID = str(uuid.uuid4())
+TXN_ID = str(uuid.uuid4())
+TOKEN_A = "ai-token-AAAA"
+TOKEN_B = "ai-token-BBBB"
+
+
+# ---------- Fakes ----------
+
+
+class FakeLLM:
+    """Returns a canned plan for complete_json and canned text for complete."""
+
+    def __init__(self, plan=None, answer="Synthesized answer.",
+                 plan_error=None, synth_error=None):
+        self.plan = plan if plan is not None else {
+            "action": "tool_call",
+            "tool_name": "get_accounts",
+            "arguments": {},
+            "intent": "accounts",
+        }
+        self.answer = answer
+        self.plan_error = plan_error
+        self.synth_error = synth_error
+        self.json_calls: list[str] = []
+        self.text_calls: list[str] = []
+
+    async def complete_json(self, *, system, user, max_tokens=1024):
+        self.json_calls.append(user)
+        if self.plan_error:
+            raise self.plan_error
+        return dict(self.plan)
+
+    async def complete(self, *, system, user, json_mode=False, max_tokens=1024):
+        self.text_calls.append(user)
+        if self.synth_error:
+            raise self.synth_error
+        return self.answer
+
+
+class FakeMcpClient:
+    """Routes canned payloads per tool name; records token+args per call."""
+
+    def __init__(self, payloads=None, error=None):
+        self.payloads = payloads or {}
+        self.error = error
+        self.calls: list[dict] = []
+
+    async def call_tool(self, *, access_token, name, arguments=None):
+        self.calls.append({"token": access_token, "name": name,
+                           "arguments": arguments})
+        if self.error:
+            raise self.error
+        return self.payloads.get(
+            name,
+            {"is_error": False, "content": [{"type": "text", "text": "ok"}],
+             "structured": {"items": []}, "request_id": "fake"},
+        )
+
+
+def _ctx(token=TOKEN_A, *, customer=True):
+    return AgentAuthContext(
+        user_id=uuid.uuid4(),
+        role="BANKING_CLIENT" if customer else "BANKING_ADMIN",
+        access_token=token,
+        customer_id=uuid.uuid4() if customer else None,
+        pdi="PDI" if customer else None,
+    )
+
+
+def _agent(plan=None, payloads=None, mcp_error=None, answer="Answer.",
+           plan_error=None, synth_error=None):
+    client = FakeMcpClient(payloads=payloads, error=mcp_error)
+    adapter = AgentMcpToolAdapter(client)
+    llm = FakeLLM(plan=plan, answer=answer, plan_error=plan_error,
+                  synth_error=synth_error)
+    return AccountIntelligenceAgent(llm, adapter), client, llm
+
+
+def _run(agent, request="hello", ctx=None):
+    async def main():
+        cv = set_agent_auth_context(ctx or _ctx())
+        try:
+            return await agent.run({"user_request": request})
+        finally:
+            reset_agent_auth_context(cv)
+
+    return asyncio.run(main())
+
+
+def _plan(tool, args=None, action="tool_call"):
+    return {"action": action, "tool_name": tool, "arguments": args or {},
+            "intent": "test"}
+
+
+BALANCE_PAYLOAD = {
+    "is_error": False,
+    "content": [{"type": "text", "text": "balance ok"}],
+    "structured": {"account_id": ACC_ID, "balance": "1250.50",
+                   "currency": "TND"},
+    "request_id": "r1",
+}
+TXNS_PAYLOAD = {
+    "is_error": False,
+    "content": [{"type": "text", "text": "txns"}],
+    "structured": {"items": [{"id": TXN_ID, "amount": "10.00",
+                              "currency": "TND"}],
+                   "total": 42, "page": 1, "page_size": 20,
+                   "total_pages": 3},
+    "request_id": "r2",
+}
+
+
+# ---------- A. Intent understanding ----------
+
+
+def test_balance_request_uses_balance_tool():
+    agent, client, _ = _agent(
+        plan=_plan("get_account_balance", {"account_id": ACC_ID}),
+        payloads={"get_account_balance": BALANCE_PAYLOAD})
+    out = _run(agent, "what is my balance?")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert client.calls[0]["name"] == "get_account_balance"
+    assert client.calls[0]["arguments"] == {"account_id": ACC_ID}
+    assert out["final_response"] == "Answer."
+
+
+def test_transaction_history_request():
+    agent, client, _ = _agent(
+        plan=_plan("get_transactions",
+                   {"transaction_type": "transfer", "page": 1}),
+        payloads={"get_transactions": TXNS_PAYLOAD})
+    out = _run(agent, "show my transactions")
+    assert client.calls[0]["name"] == "get_transactions"
+    # enum coerced to backend value, page int preserved
+    assert client.calls[0]["arguments"]["transaction_type"] == "TRANSFER"
+    assert client.calls[0]["arguments"]["page"] == 1
+    # partial pagination flagged for the synthesizer
+    assert "PARTIAL RESULTS" in agent._llm.text_calls[0]
+
+
+def test_transaction_detail_request():
+    agent, client, _ = _agent(
+        plan=_plan("get_transaction_details", {"transaction_id": TXN_ID}))
+    _run(agent, "details of transaction X")
+    assert client.calls[0]["name"] == "get_transaction_details"
+
+
+def test_beneficiary_request():
+    agent, client, _ = _agent(plan=_plan("get_beneficiaries"))
+    _run(agent, "list my beneficiaries")
+    assert client.calls[0]["name"] == "get_beneficiaries"
+    assert client.calls[0]["arguments"] == {}
+
+
+def test_transfer_status_request():
+    agent, client, _ = _agent(plan=_plan("get_transfers", {"status": "executed"}))
+    _run(agent, "status of my transfers")
+    assert client.calls[0]["name"] == "get_transfers"
+    assert client.calls[0]["arguments"]["status"] == "EXECUTED"
+
+
+def test_card_status_request():
+    agent, client, _ = _agent(plan=_plan("get_cards"))
+    _run(agent, "what cards do I have?")
+    assert client.calls[0]["name"] == "get_cards"
+
+
+def test_dispute_status_request():
+    agent, client, _ = _agent(plan=_plan("get_disputes"))
+    _run(agent, "any disputes?")
+    assert client.calls[0]["name"] == "get_disputes"
+
+
+def test_unsupported_request_declined():
+    agent, client, _ = _agent(
+        plan={"action": "decline",
+              "response": "I can only answer read-only questions."})
+    out = _run(agent, "block my card")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert client.calls == []
+    assert "read-only" in out["final_response"]
+
+
+def test_clarify_action_asks_question():
+    agent, client, _ = _agent(
+        plan={"action": "clarify",
+              "clarification_question": "Which account do you mean?"})
+    out = _run(agent, "my balance")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert out["pending_clarification_question"] == "Which account do you mean?"
+    assert client.calls == []
+
+
+# ---------- B. Tool selection / restrictions ----------
+
+
+def test_write_tool_rejected_by_validation():
+    agent, client, _ = _agent(plan=_plan("create_beneficiary", {}))
+    out = _run(agent, "add beneficiary")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert client.calls == []  # never reached MCP
+
+
+def test_prepare_transfer_rejected():
+    agent, client, _ = _agent(plan=_plan("prepare_transfer", {}))
+    out = _run(agent, "send money")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert client.calls == []
+
+
+def test_unknown_tool_rejected():
+    agent, client, _ = _agent(plan=_plan("delete_everything"))
+    out = _run(agent, "do something")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert client.calls == []
+
+
+def test_all_catalog_tools_have_arg_specs():
+    assert set(TOOL_ARG_SPECS) == READ_ONLY_TOOL_NAMES
+    assert not (set(TOOL_ARG_SPECS) & WRITE_TOOL_NAMES)
+
+
+# ---------- C. Authentication ----------
+
+
+def test_missing_auth_context_fails_closed():
+    agent, _, _ = _agent()
+    with pytest.raises(UnauthorizedError):
+        asyncio.run(agent.run({"user_request": "hi"}))
+
+
+def test_admin_context_rejected():
+    agent, client, _ = _agent()
+    with pytest.raises(ForbiddenError):
+        _run(agent, ctx=_ctx(customer=False))
+    assert client.calls == []
+
+
+def test_correct_token_reaches_mcp():
+    agent, client, _ = _agent()
+    _run(agent, ctx=_ctx(TOKEN_B))
+    assert client.calls[0]["token"] == TOKEN_B
+
+
+def test_concurrent_requests_isolated():
+    agent, client, _ = _agent()
+
+    async def one(token):
+        cv = set_agent_auth_context(_ctx(token))
+        try:
+            return await agent.run({"user_request": "accounts"})
+        finally:
+            reset_agent_auth_context(cv)
+
+    async def main():
+        await asyncio.gather(one(TOKEN_A), one(TOKEN_B))
+
+    asyncio.run(main())
+    tokens = sorted(c["token"] for c in client.calls)
+    assert tokens == sorted([TOKEN_A, TOKEN_B])
+
+
+def test_identity_args_rejected_before_network():
+    agent, client, _ = _agent(
+        plan=_plan("get_accounts", {"customer_id": str(uuid.uuid4())}))
+    out = _run(agent, "my accounts")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert client.calls == []
+
+
+# ---------- D. Tool arguments ----------
+
+
+def test_missing_required_arg_triggers_clarification():
+    agent, client, _ = _agent(
+        plan=_plan("get_account_balance", {}))  # account_id missing
+    out = _run(agent, "what is the balance?")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "account" in out["pending_clarification_question"].lower()
+    assert client.calls == []
+
+
+def test_unsupported_filter_rejected():
+    agent, client, _ = _agent(
+        plan=_plan("get_transactions", {"merchant_name": "Carrefour"}))
+    out = _run(agent, "carrefour transactions")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert client.calls == []
+
+
+def test_malformed_uuid_rejected():
+    agent, client, _ = _agent(
+        plan=_plan("get_account_details", {"account_id": "not-a-uuid"}))
+    out = _run(agent, "account details")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert client.calls == []
+
+
+def test_invalid_enum_rejected():
+    agent, client, _ = _agent(
+        plan=_plan("get_transfers", {"status": "banana"}))
+    out = _run(agent, "transfers")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert client.calls == []
+
+
+def test_page_size_bounds_enforced():
+    with pytest.raises(ValidationError):
+        validate_tool_call("get_transactions", {"page_size": 500})
+    with pytest.raises(ValidationError):
+        validate_tool_call("get_transactions", {"page": 0})
+
+
+def test_missing_tool_arguments_exception():
+    with pytest.raises(MissingToolArguments) as ei:
+        validate_tool_call("get_card_details", {})
+    assert ei.value.missing == ["card_id"]
+
+
+# ---------- E. Financial accuracy / state ----------
+
+
+def test_mcp_results_preserved_in_state():
+    agent, _, _ = _agent(
+        plan=_plan("get_account_balance", {"account_id": ACC_ID}),
+        payloads={"get_account_balance": BALANCE_PAYLOAD})
+    out = _run(agent, "balance?")
+    tr = out["tool_results"][0]
+    assert tr.raw["structured"]["balance"] == "1250.50"
+    assert tr.raw["structured"]["currency"] == "TND"
+    assert_state_safe(tr.model_dump(mode="json"))
+
+
+def test_empty_results_not_treated_as_zero():
+    empty = {"is_error": False,
+             "content": [{"type": "text", "text": "none"}],
+             "structured": {"items": [], "total": 0}, "request_id": "e"}
+    agent, _, llm = _agent(
+        plan=_plan("get_beneficiaries"),
+        payloads={"get_beneficiaries": empty},
+        answer="You have no beneficiaries registered.")
+    out = _run(agent, "beneficiaries?")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert out["tool_results"][0].raw["structured"]["items"] == []
+    # synthesis prompt carried the raw empty payload, not a fabricated zero
+    assert '"items": []' in llm.text_calls[0]
+
+
+def test_no_financial_data_in_state_or_token():
+    agent, client, _ = _agent()
+    out = _run(agent, ctx=_ctx(TOKEN_A))
+    import json as _json
+    blob = _json.dumps(out, default=str)
+    assert TOKEN_A not in blob
+    assert_state_safe({k: v for k, v in out.items()})
+
+
+def test_sensitive_workflow_fields_untouched():
+    agent, _, _ = _agent()
+    out = _run(agent, "accounts")
+    assert "pending_transfer_snapshot" not in out
+    assert "pending_transfer_id" not in out
+
+
+# ---------- F. Error handling ----------
+
+
+def test_groq_unavailable_fails_safely():
+    agent, client, _ = _agent(plan_error=LLMUnavailableError("down"))
+    out = _run(agent, "balance?")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert client.calls == []
+    assert "couldn't complete" in out["final_response"]
+
+
+def test_groq_bad_plan_response():
+    agent, _, _ = _agent(plan_error=LLMResponseError("bad json"))
+    out = _run(agent, "balance?")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+
+
+def test_mcp_unavailable_fails_safely():
+    agent, _, _ = _agent(mcp_error=McpUnavailableError("down"))
+    out = _run(agent, "accounts")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert "couldn't complete" in out["final_response"]
+
+
+def test_mcp_auth_error_fails_safely():
+    agent, _, _ = _agent(mcp_error=McpAuthError("expired"))
+    out = _run(agent, "accounts")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+
+
+def test_mcp_tool_error_fails_safely():
+    agent, _, _ = _agent(mcp_error=McpToolError("protocol"))
+    out = _run(agent, "accounts")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+
+
+def test_tool_level_error_reported():
+    err_payload = {"is_error": True,
+                   "content": [{"type": "text", "text": "Not found."}],
+                   "structured": None, "request_id": "x"}
+    agent, _, _ = _agent(
+        plan=_plan("get_account_details", {"account_id": ACC_ID}),
+        payloads={"get_account_details": err_payload})
+    out = _run(agent, "account details")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert out["tool_results"][0].is_error is True
+    assert "Not found" in out["final_response"]
+
+
+def test_synth_llm_failure_still_completes_honestly():
+    agent, _, _ = _agent(synth_error=LLMUnavailableError("down"))
+    out = _run(agent, "accounts")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert "couldn't compose" in out["final_response"]
+    assert out["tool_results"]  # real data was retrieved
+
+
+def test_empty_user_request_asks_clarification():
+    agent, client, _ = _agent()
+    out = _run(agent, "   ")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert client.calls == []
+
+
+# ---------- Graph integration ----------
+
+
+def test_subgraph_executes_end_to_end():
+    agent, client, _ = _agent()
+
+    async def main():
+        cv = set_agent_auth_context(_ctx())
+        try:
+            graph = build_account_intelligence_graph(agent=agent)
+            return await graph.ainvoke(
+                {"user_request": "my accounts"},
+                config={"configurable": {"thread_id": f"g-{uuid.uuid4()}"}},
+            )
+        finally:
+            reset_agent_auth_context(cv)
+
+    out = asyncio.run(main())
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert client.calls[0]["name"] == "get_accounts"

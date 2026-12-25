@@ -70,6 +70,13 @@ class Settings(BaseSettings):
     # "postgres" (durable, uses DATABASE_URL; tables owned by LangGraph).
     AGENT_CHECKPOINT_BACKEND: str = "memory"
 
+    # Groq LLM for agent reasoning (Phase 6.4). No default key — the LLM
+    # client fails closed when GROQ_API_KEY is unset. The key is repr=False
+    # so it can never leak through settings dumps or logs.
+    GROQ_API_KEY: str | None = Field(default=None, repr=False)
+    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_TIMEOUT_SECONDS: float = 30.0
+
     @model_validator(mode="after")
     def assemble_database_url(self) -> "Settings":
         """Build DATABASE_URL from individual POSTGRES_* variables if omitted."""
