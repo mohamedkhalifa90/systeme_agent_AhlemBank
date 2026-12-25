@@ -894,3 +894,111 @@ def test_plan_prompt_teaches_reference_passthrough():
     assert "TN-E2E-CHK-001" in PLAN_SYSTEM
     # clarify only when NO reference at all
     assert "NO beneficiary reference" in PLAN_SYSTEM
+
+
+# ---------- Card reference resolution ----------
+
+CARDS_PAYLOAD = {
+    "is_error": False,
+    "content": [{"type": "text", "text": "cards"}],
+    "structured": {
+        "items": [
+            {"id": CARD_ID, "masked_number": "**** **** **** 4242",
+             "card_type": "DEBIT", "status": "ACTIVE"},
+            {"id": str(uuid.uuid4()), "masked_number": "**** **** **** 9876",
+             "card_type": "CREDIT", "status": "ACTIVE"},
+        ],
+        "total": 2,
+    },
+    "request_id": "cr1",
+}
+
+
+def _card_plan(card_ref):
+    return _plan("request_card_action",
+                 {"card_id": card_ref, "request_type": "BLOCK",
+                  "reason": "suspected fraud"})
+
+
+def test_card_last4_resolves_and_submits_request():
+    agent, client, _ = _agent(
+        plan=_card_plan("4242"),
+        payloads={"get_cards": CARDS_PAYLOAD,
+                  "request_card_action": CARD_PAYLOAD})
+    out = _run(agent, "bloquer ma carte 4242")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    names = [c["name"] for c in client.calls]
+    assert names == ["get_cards", "request_card_action"]
+    assert client.calls[1]["arguments"]["card_id"] == CARD_ID
+    assert client.calls[1]["arguments"]["request_type"] == "BLOCK"
+    # lookup ToolResult merged
+    assert [t.tool_name for t in out["tool_results"]] == [
+        "get_cards", "request_card_action"]
+
+
+def test_card_masked_number_resolves():
+    agent, client, _ = _agent(
+        plan=_card_plan("****  ****  ****  4242"),
+        payloads={"get_cards": CARDS_PAYLOAD,
+                  "request_card_action": CARD_PAYLOAD})
+    out = _run(agent, "bloquer ma carte **** 4242")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert client.calls[1]["arguments"]["card_id"] == CARD_ID
+
+
+def test_unknown_card_reference_asks_clarification():
+    agent, client, _ = _agent(
+        plan=_card_plan("0000"),
+        payloads={"get_cards": CARDS_PAYLOAD})
+    out = _run(agent, "bloquer ma carte 0000")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "0000" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_cards"]
+
+
+def test_ambiguous_card_reference_fails_closed():
+    dup = {"id": str(uuid.uuid4()),
+           "masked_number": "**** **** **** 4242"}
+    payload = {"is_error": False, "content": [],
+               "structured": {"items": [
+                   {"id": CARD_ID, "masked_number": "**** **** **** 4242"},
+                   dup], "total": 2}}
+    agent, client, _ = _agent(
+        plan=_card_plan("4242"),
+        payloads={"get_cards": payload})
+    out = _run(agent, "bloquer ma carte 4242")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "More than one" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_cards"]
+
+
+def test_card_lookup_error_fails_honestly():
+    err_payload = {"is_error": True,
+                   "content": [{"type": "text", "text": "boom"}],
+                   "structured": None, "request_id": "x"}
+    agent, client, _ = _agent(
+        plan=_card_plan("4242"),
+        payloads={"get_cards": err_payload})
+    out = _run(agent, "bloquer ma carte 4242")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert [c["name"] for c in client.calls] == ["get_cards"]
+
+
+def test_card_phrase_reference_never_matches():
+    """Free text like 'carte 4242' must NOT extract digits — clarify."""
+    agent, client, _ = _agent(
+        plan=_card_plan("carte 4242"),
+        payloads={"get_cards": CARDS_PAYLOAD})
+    out = _run(agent, "bloquer ma carte 4242")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert [c["name"] for c in client.calls] == ["get_cards"]
+
+
+def test_valid_card_uuid_skips_lookup():
+    agent, client, _ = _agent(
+        plan=_card_plan(CARD_ID),
+        payloads={"request_card_action": CARD_PAYLOAD})
+    out = _run(agent, "bloquer ma carte")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert [c["name"] for c in client.calls] == ["request_card_action"]
+    assert client.calls[0]["arguments"]["card_id"] == CARD_ID

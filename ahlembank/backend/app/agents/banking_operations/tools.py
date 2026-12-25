@@ -90,7 +90,8 @@ TOOL_ARG_SPECS: dict[str, tuple[ArgSpec, ...]] = {
         ArgSpec("transfer_id", _U, required=True, label="transfer"),
     ),
     "request_card_action": (
-        ArgSpec("card_id", _U, required=True, label="card"),
+        ArgSpec("card_id", _U, required=True,
+                label="card (last 4 digits or masked number)"),
         ArgSpec("request_type", _E, required=True,
                 enum_values=frozenset(t.value for t in CardRequestType),
                 label="block or unblock"),

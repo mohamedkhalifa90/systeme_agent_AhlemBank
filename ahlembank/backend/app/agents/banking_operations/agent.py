@@ -286,12 +286,43 @@ def _match_account_numbers(lookup, reference: Any) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+def _match_cards(lookup, reference: Any) -> list[str]:
+    """Match a card by its last-4 digits or full masked number → UUIDs.
+
+    Accepted reference forms only:
+    - exactly 4 digits (e.g. "4242") → last-4 match on masked_number;
+    - a full masked number (e.g. "**** **** **** 4242") → normalized
+      whitespace/case-insensitive equality.
+    Anything else (phrases, partial numbers) never matches — no digits
+    are extracted from free text.
+    """
+    structured = (lookup.raw or {}).get("structured") or {}
+    items = structured.get("items")
+    if not isinstance(items, list):
+        return []
+    ref = str(reference).strip()
+    normalized_ref = "".join(ref.split()).lower()
+    is_last4 = ref.isdigit() and len(ref) == 4
+    if not is_last4 and not normalized_ref:
+        return []
+    ids = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("id") is None:
+            continue
+        masked = str(item.get("masked_number") or "")
+        masked_norm = "".join(masked.split()).lower()
+        if (is_last4 and masked[-4:] == ref) or masked_norm == normalized_ref:
+            ids.append(str(item["id"]))
+    return list(dict.fromkeys(ids))
+
+
 # (argument name, lookup tool, matcher, entity label for messages)
 _REFERENCE_LOOKUPS = (
     ("beneficiary_id", "get_beneficiaries", _match_beneficiaries,
      "beneficiary"),
     ("source_account_id", "get_accounts", _match_account_numbers,
      "account"),
+    ("card_id", "get_cards", _match_cards, "card"),
 )
 
 
