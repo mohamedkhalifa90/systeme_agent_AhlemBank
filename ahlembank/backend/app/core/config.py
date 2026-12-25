@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     # client fails closed when GROQ_API_KEY is unset. The key is repr=False
     # so it can never leak through settings dumps or logs.
     GROQ_API_KEY: str | None = Field(default=None, repr=False)
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
     GROQ_TIMEOUT_SECONDS: float = 30.0
 
     @model_validator(mode="after")
