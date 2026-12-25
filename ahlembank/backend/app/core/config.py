@@ -77,6 +77,19 @@ class Settings(BaseSettings):
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     GROQ_TIMEOUT_SECONDS: float = 30.0
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_empty_env_values(cls, data: object) -> object:
+        """Treat ``KEY=`` (empty) .env entries as unset.
+
+        Template .env files ship many ``KEY=`` placeholders; pydantic would
+        otherwise feed "" into int/bool fields and fail validation. Empty
+        strings are dropped so field defaults (or real env vars) apply.
+        """
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if v != ""}
+        return data
+
     @model_validator(mode="after")
     def assemble_database_url(self) -> "Settings":
         """Build DATABASE_URL from individual POSTGRES_* variables if omitted."""

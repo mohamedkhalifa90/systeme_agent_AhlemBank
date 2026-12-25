@@ -109,7 +109,7 @@ def fake_transport(monkeypatch):
         global transport_closed
         assert http_client is not None
         try:
-            yield (object(), object(), lambda: "test-session-id")
+            yield (object(), object())
         finally:
             transport_closed = True
 

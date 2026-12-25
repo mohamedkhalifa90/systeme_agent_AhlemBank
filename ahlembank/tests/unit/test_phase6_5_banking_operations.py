@@ -654,3 +654,243 @@ def test_subgraph_executes():
     assert out["workflow_status"] == WorkflowStatus.COMPLETED
     assert client.calls[0]["name"] == "prepare_transfer"
     assert out["pending_transfer_id"] == TRF_ID
+
+
+# ---------- Beneficiary reference resolution ----------
+
+BENE_LIST_PAYLOAD = {
+    "is_error": False,
+    "content": [{"type": "text", "text": "beneficiaries"}],
+    "structured": {
+        "items": [
+            {"id": BEN_ID, "name": "Sami Ben Ali",
+             "bank_name": "Banque de Tunisie",
+             "account_number": "TN59 1234 5678 9012 3456 8901",
+             "is_internal": False, "is_active": True},
+            {"id": str(uuid.uuid4()), "name": "Lea Trabelsi",
+             "bank_name": "STB", "account_number": "TN00 9999",
+             "is_internal": False, "is_active": True},
+        ],
+        "total": 2,
+    },
+    "request_id": "bl1",
+}
+
+
+def _transfer_by_name_plan(ref="Sami Ben Ali"):
+    return _plan("prepare_transfer",
+                 {"source_account_id": SRC_ACC,
+                  "beneficiary_id": ref,
+                  "amount": "100.00"})
+
+
+def test_beneficiary_name_resolves_and_prepares_transfer():
+    agent, client, _ = _agent(
+        plan=_transfer_by_name_plan(),
+        payloads={"get_beneficiaries": BENE_LIST_PAYLOAD,
+                  "prepare_transfer": TRF_PAYLOAD})
+    out = _run(agent, "virement de 100 TND vers Sami Ben Ali")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    names = [c["name"] for c in client.calls]
+    assert names == ["get_beneficiaries", "prepare_transfer"]
+    assert client.calls[1]["arguments"]["beneficiary_id"] == BEN_ID
+    # lookup ToolResult merged for transparency
+    assert [t.tool_name for t in out["tool_results"]] == [
+        "get_beneficiaries", "prepare_transfer"]
+    # still only a PREPARED transfer — no confirm/execute call exists
+    assert out["pending_transfer_id"] == TRF_ID
+
+
+def test_beneficiary_account_number_also_resolves():
+    agent, client, _ = _agent(
+        plan=_transfer_by_name_plan("tn59 1234 5678 9012 3456 8901"),
+        payloads={"get_beneficiaries": BENE_LIST_PAYLOAD,
+                  "prepare_transfer": TRF_PAYLOAD})
+    out = _run(agent, "virement vers TN59 1234 ...")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert client.calls[1]["arguments"]["beneficiary_id"] == BEN_ID
+
+
+def test_unknown_beneficiary_asks_clarification():
+    agent, client, _ = _agent(
+        plan=_transfer_by_name_plan("Personne Inconnue"),
+        payloads={"get_beneficiaries": BENE_LIST_PAYLOAD})
+    out = _run(agent, "virement vers Personne Inconnue")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "Personne Inconnue" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_beneficiaries"]
+
+
+def test_ambiguous_beneficiary_fails_closed():
+    dup = {"id": str(uuid.uuid4()), "name": "Sami Ben Ali",
+           "account_number": "TN00 0000"}
+    payload = {"is_error": False, "content": [],
+               "structured": {"items": [
+                   {"id": BEN_ID, "name": "Sami Ben Ali",
+                    "account_number": "TN59 1234"}, dup], "total": 2}}
+    agent, client, _ = _agent(
+        plan=_transfer_by_name_plan(),
+        payloads={"get_beneficiaries": payload})
+    out = _run(agent, "virement vers Sami Ben Ali")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "More than one" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_beneficiaries"]
+
+
+def test_valid_beneficiary_uuid_skips_resolution():
+    agent, client, _ = _agent(
+        plan=_plan("prepare_transfer",
+                   {"source_account_id": SRC_ACC,
+                    "beneficiary_id": BEN_ID, "amount": "100.00"}),
+        payloads={"prepare_transfer": TRF_PAYLOAD})
+    out = _run(agent, "virement de 100 TND")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert [c["name"] for c in client.calls] == ["prepare_transfer"]
+    assert client.calls[0]["arguments"]["beneficiary_id"] == BEN_ID
+
+
+def test_beneficiary_lookup_error_fails_honestly():
+    err_payload = {"is_error": True,
+                   "content": [{"type": "text", "text": "boom"}],
+                   "structured": None, "request_id": "x"}
+    agent, client, _ = _agent(
+        plan=_transfer_by_name_plan(),
+        payloads={"get_beneficiaries": err_payload})
+    out = _run(agent, "virement vers Sami Ben Ali")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert [c["name"] for c in client.calls] == ["get_beneficiaries"]
+
+
+def test_delete_beneficiary_also_resolves_reference():
+    agent, client, _ = _agent(
+        plan=_plan("delete_beneficiary",
+                   {"beneficiary_id": "Sami Ben Ali"}),
+        payloads={"get_beneficiaries": BENE_LIST_PAYLOAD})
+    out = _run(agent, "supprime Sami Ben Ali")
+    names = [c["name"] for c in client.calls]
+    assert names == ["get_beneficiaries", "delete_beneficiary"]
+    assert client.calls[1]["arguments"]["beneficiary_id"] == BEN_ID
+
+
+# ---------- Source account-number resolution + prompt ----------
+
+ACCOUNTS_PAYLOAD = {
+    "is_error": False,
+    "content": [{"type": "text", "text": "accounts"}],
+    "structured": {
+        "items": [
+            {"id": SRC_ACC, "account_number": "TN-E2E-CHK-001",
+             "account_type": "CHECKING", "currency": "TND",
+             "balance": "5000.00", "status": "ACTIVE"},
+            {"id": str(uuid.uuid4()), "account_number": "TN-E2E-SAV-001",
+             "account_type": "SAVINGS", "currency": "TND",
+             "balance": "12000.00", "status": "ACTIVE"},
+        ],
+        "total": 2,
+    },
+    "request_id": "al1",
+}
+
+
+def test_source_account_number_resolves_before_prepare():
+    agent, client, _ = _agent(
+        plan=_plan("prepare_transfer",
+                   {"source_account_id": "tn-e2e-chk-001",
+                    "beneficiary_id": BEN_ID, "amount": "100.00"}),
+        payloads={"get_accounts": ACCOUNTS_PAYLOAD,
+                  "prepare_transfer": TRF_PAYLOAD})
+    out = _run(agent, "virement de 100 TND depuis TN-E2E-CHK-001")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    names = [c["name"] for c in client.calls]
+    assert names == ["get_accounts", "prepare_transfer"]
+    assert client.calls[1]["arguments"]["source_account_id"] == SRC_ACC
+
+
+def test_both_references_resolve_to_real_uuids():
+    """The E2E scenario: account number + beneficiary name in one plan."""
+    agent, client, _ = _agent(
+        plan=_plan("prepare_transfer",
+                   {"source_account_id": "TN-E2E-CHK-001",
+                    "beneficiary_id": "Sami Ben Ali",
+                    "amount": "100.00"}),
+        payloads={"get_accounts": ACCOUNTS_PAYLOAD,
+                  "get_beneficiaries": BENE_LIST_PAYLOAD,
+                  "prepare_transfer": TRF_PAYLOAD})
+    out = _run(agent, "virement de 100 TND vers Sami Ben Ali")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    names = [c["name"] for c in client.calls]
+    assert names == ["get_beneficiaries", "get_accounts",
+                     "prepare_transfer"]
+    final_args = client.calls[-1]["arguments"]
+    assert final_args["source_account_id"] == SRC_ACC
+    assert final_args["beneficiary_id"] == BEN_ID
+    # still only PREPARED — never executed without confirmation
+    assert out["pending_transfer_id"] == TRF_ID
+
+
+def test_unknown_source_account_asks_clarification():
+    agent, client, _ = _agent(
+        plan=_plan("prepare_transfer",
+                   {"source_account_id": "TN-E2E-NOPE",
+                    "beneficiary_id": BEN_ID, "amount": "100.00"}),
+        payloads={"get_accounts": ACCOUNTS_PAYLOAD})
+    out = _run(agent, "virement depuis TN-E2E-NOPE")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "TN-E2E-NOPE" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_accounts"]
+
+
+def test_ambiguous_source_account_fails_closed():
+    dup = {"id": str(uuid.uuid4()), "account_number": "TN-E2E-CHK-001"}
+    payload = {"is_error": False, "content": [],
+               "structured": {"items": [
+                   {"id": SRC_ACC, "account_number": "TN-E2E-CHK-001"},
+                   dup], "total": 2}}
+    agent, client, _ = _agent(
+        plan=_plan("prepare_transfer",
+                   {"source_account_id": "TN-E2E-CHK-001",
+                    "beneficiary_id": BEN_ID, "amount": "100.00"}),
+        payloads={"get_accounts": payload})
+    out = _run(agent, "virement depuis TN-E2E-CHK-001")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "More than one" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_accounts"]
+
+
+def test_source_account_lookup_error_fails_honestly():
+    err_payload = {"is_error": True,
+                   "content": [{"type": "text", "text": "boom"}],
+                   "structured": None, "request_id": "x"}
+    agent, client, _ = _agent(
+        plan=_plan("prepare_transfer",
+                   {"source_account_id": "TN-E2E-CHK-001",
+                    "beneficiary_id": BEN_ID, "amount": "100.00"}),
+        payloads={"get_accounts": err_payload})
+    out = _run(agent, "virement depuis TN-E2E-CHK-001")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert [c["name"] for c in client.calls] == ["get_accounts"]
+
+
+def test_valid_uuids_skip_all_lookups():
+    agent, client, _ = _agent(
+        plan=_plan("prepare_transfer",
+                   {"source_account_id": SRC_ACC,
+                    "beneficiary_id": BEN_ID, "amount": "100.00"}),
+        payloads={"prepare_transfer": TRF_PAYLOAD})
+    out = _run(agent, "virement de 100 TND")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert [c["name"] for c in client.calls] == ["prepare_transfer"]
+
+
+def test_plan_prompt_teaches_reference_passthrough():
+    """PLAN_SYSTEM must tell the planner that beneficiary/account
+    references may be passed as-is — the resolver handles them."""
+    from app.agents.banking_operations.prompts import PLAN_SYSTEM
+
+    assert "beneficiary_id" in PLAN_SYSTEM
+    assert "AS-IS" in PLAN_SYSTEM
+    assert "Sami Ben Ali" in PLAN_SYSTEM
+    assert "source_account_id" in PLAN_SYSTEM
+    assert "TN-E2E-CHK-001" in PLAN_SYSTEM
+    # clarify only when NO reference at all
+    assert "NO beneficiary reference" in PLAN_SYSTEM

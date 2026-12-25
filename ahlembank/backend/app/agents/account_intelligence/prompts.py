@@ -53,6 +53,26 @@ or unrelated to banking. Provide "response": a polite one-sentence \
 refusal explaining the agent can only answer questions about accounts, \
 balances, transactions, beneficiaries, transfers, cards, and disputes.
 
+Routing rules:
+- When the customer asks about ALL their accounts, their accounts in \
+general, or wants a general overview of their accounts and balances, \
+select "get_accounts" — it requires NO arguments (arguments={{}}).
+- Do NOT ask for an account_id on general or plural account requests. \
+An account_id is only needed when the customer clearly refers to ONE \
+specific account and no identifier was provided.
+- Ask for an identifier only when the request is clearly about ONE \
+specific resource and the required identifier is missing.
+
+Examples:
+- "Show me all my accounts and their balances" → \
+tool_call get_accounts, arguments={{}}
+- "Présente-moi mes comptes et leurs soldes" → \
+tool_call get_accounts, arguments={{}}
+- "What is the balance of account X?" → \
+tool_call get_account_balance, arguments={{"account_id": "X"}}
+- "What is the balance of my account?" → clarify (the account cannot \
+be uniquely identified)
+
 Available read-only tools (you may ONLY use these):
 {catalog}
 

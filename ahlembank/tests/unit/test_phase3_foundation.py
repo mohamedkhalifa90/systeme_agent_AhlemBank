@@ -142,11 +142,14 @@ def test_fastapi_health_endpoint() -> None:
 
 def test_fastapi_db_health_endpoint_handles_missing_config(monkeypatch) -> None:
     """GET /health/db returns 503 cleanly when DATABASE_URL is not configured."""
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    monkeypatch.delenv("POSTGRES_HOST", raising=False)
-    monkeypatch.delenv("POSTGRES_DB", raising=False)
-    monkeypatch.delenv("POSTGRES_USER", raising=False)
-    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    # Set (not delete): env vars take precedence over .env file values, and
+    # empty strings are treated as unset by Settings._drop_empty_env_values —
+    # this keeps the test hermetic even when .env configures a real database.
+    for var in (
+        "DATABASE_URL", "POSTGRES_HOST", "POSTGRES_DB",
+        "POSTGRES_USER", "POSTGRES_PASSWORD",
+    ):
+        monkeypatch.setenv(var, "")
 
     from app.core import config, database
 

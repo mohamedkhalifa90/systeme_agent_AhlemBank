@@ -72,12 +72,14 @@ TOOL_ARG_SPECS: dict[str, tuple[ArgSpec, ...]] = {
         ArgSpec("internal_account_id", _U, label="internal account"),
     ),
     "delete_beneficiary": (
-        ArgSpec("beneficiary_id", _U, required=True, label="beneficiary"),
+        ArgSpec("beneficiary_id", _U, required=True,
+                label="beneficiary name, account number or id"),
     ),
     "prepare_transfer": (
         ArgSpec("source_account_id", _U, required=True,
-                label="source account"),
-        ArgSpec("beneficiary_id", _U, required=True, label="beneficiary"),
+                label="source account number or id"),
+        ArgSpec("beneficiary_id", _U, required=True,
+                label="beneficiary name, account number or id"),
         ArgSpec("amount", _D, required=True, label="amount"),
         ArgSpec("currency", _C, label="currency"),
         ArgSpec("description", _T, max_length=500, label="description"),

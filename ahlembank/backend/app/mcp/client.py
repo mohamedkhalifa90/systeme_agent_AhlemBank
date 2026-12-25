@@ -89,7 +89,10 @@ class BankingMcpClient:
                 async with streamable_http_client(
                     self._base_url, http_client=http_client
                 ) as streams:
-                    read_stream, write_stream, _session_id = streams
+                    # mcp==2.3.0 yields (read_stream, write_stream); the
+                    # session lifecycle (initialize header, DELETE on close)
+                    # is owned internally by StreamableHTTPTransport.
+                    read_stream, write_stream = streams
                     async with ClientSession(read_stream, write_stream) as session:
                         await session.initialize()
                         yield session

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from typing import Any
 
 from app.agents.account_intelligence.prompts import (
@@ -30,6 +31,7 @@ from app.agents.account_intelligence.prompts import (
     pagination_note,
 )
 from app.agents.account_intelligence.tools import (
+    TOOL_ARG_SPECS,
     MissingToolArguments,
     friendly_missing_labels,
     validate_tool_call,
@@ -98,18 +100,28 @@ class AccountIntelligenceAgent:
                 ),
             }
 
-        # --- 2. Validate the proposed call deterministically ---
+        # --- 2. Resolve public account numbers, then validate deterministically ---
         tool_name = str(plan.get("tool_name") or "").strip()
+        arguments, early, lookup_results = (
+            await self._resolve_account_references(
+                state, tool_name, plan.get("arguments")
+            )
+        )
+        if early is not None:
+            return early
         try:
-            arguments = validate_tool_call(tool_name, plan.get("arguments"))
+            arguments = validate_tool_call(tool_name, arguments)
         except MissingToolArguments as exc:
             labels = friendly_missing_labels(exc.tool_name, exc.missing)
             return _clarify(
                 state,
                 f"To look that up I need your {labels}. Could you provide it?",
+                tool_results=lookup_results,
             )
         except (ValidationError, AppException) as exc:
-            return _failed(state, _safe_message(exc))
+            return _failed(
+                state, _safe_message(exc), tool_results=lookup_results
+            )
 
         # --- 3. Invoke through the MCP adapter (request-scoped JWT) ---
         try:
@@ -119,7 +131,7 @@ class AccountIntelligenceAgent:
         except AppException as exc:
             return _failed(state, _safe_message(exc))
 
-        tool_results = [result]
+        tool_results = [*lookup_results, result]
 
         if result.is_error:
             return {
@@ -169,6 +181,93 @@ class AccountIntelligenceAgent:
             "final_response": answer.strip(),
         }
 
+    async def _resolve_account_references(
+        self,
+        state: BankingState,
+        tool_name: str,
+        raw_arguments: Any,
+    ) -> tuple[Any, dict[str, Any] | None, list[ToolResult]]:
+        """Resolve public account numbers to internal UUIDs when needed.
+
+        Customers reference accounts by ``account_number``; the detail
+        tools require the internal ``id`` UUID. When a uuid-typed
+        ``account_id`` argument is not itself a UUID, look the supplied
+        reference up via the read-only ``get_accounts`` tool. The MCP
+        server scopes results to the JWT-authenticated customer, so
+        cross-customer accounts are unreachable; identity fields are
+        never taken from the LLM.
+
+        Returns ``(arguments, early_response, lookup_results)``:
+        - ``early_response`` set → return it immediately; it already
+          carries ``lookup_results`` in ``tool_results``.
+        - otherwise ``arguments`` is the dict to hand to
+          ``validate_tool_call`` (unchanged or UUID-substituted) and
+          ``lookup_results`` holds any get_accounts ToolResult to merge
+          into the final state's tool_results.
+        """
+        if not isinstance(raw_arguments, dict):
+            return raw_arguments, None, []
+        arg_specs = {a.name: a for a in TOOL_ARG_SPECS.get(tool_name, ())}
+        spec = arg_specs.get("account_id")
+        if spec is None or spec.kind != "uuid":
+            return raw_arguments, None, []
+        value = raw_arguments.get("account_id")
+        if value in (None, ""):
+            return raw_arguments, None, []
+        try:
+            uuid.UUID(str(value).strip())
+        except (ValueError, AttributeError, TypeError):
+            pass
+        else:
+            return raw_arguments, None, []  # already an internal UUID
+
+        lookup = await self._adapter.invoke("get_accounts", {})
+        lookup_results = [lookup]
+        if lookup.is_error:
+            return None, _failed(
+                state,
+                "I couldn't retrieve your accounts to resolve that "
+                "account reference. Please try again.",
+                tool_results=lookup_results,
+            ), lookup_results
+
+        matches = _match_account_numbers(lookup, value)
+        if not matches:
+            return None, _clarify(
+                state,
+                f"I couldn't find an account numbered {value}. Please "
+                "check the number or ask me to list your accounts.",
+                tool_results=lookup_results,
+            ), lookup_results
+        if len(matches) > 1:
+            return None, _clarify(
+                state,
+                "More than one of your accounts matches that reference. "
+                "Please specify the account more precisely.",
+                tool_results=lookup_results,
+            ), lookup_results
+
+        resolved = dict(raw_arguments)
+        resolved["account_id"] = matches[0]
+        return resolved, None, lookup_results
+
+
+def _match_account_numbers(lookup: ToolResult, account_ref: Any) -> list[str]:
+    """Exact case-insensitive account_number matches → internal UUIDs."""
+    structured = (lookup.raw or {}).get("structured") or {}
+    items = structured.get("items")
+    if not isinstance(items, list):
+        return []
+    wanted = str(account_ref).strip().upper()
+    ids = [
+        str(item["id"])
+        for item in items
+        if isinstance(item, dict)
+        and str(item.get("account_number") or "").strip().upper() == wanted
+        and item.get("id") is not None
+    ]
+    return list(dict.fromkeys(ids))
+
 
 def _extract_user_request(state: BankingState) -> str:
     """Latest customer text: state field first, else last human message."""
@@ -190,17 +289,28 @@ def _extract_user_request(state: BankingState) -> str:
     return ""
 
 
-def _clarify(state: BankingState, question: str) -> dict[str, Any]:
-    return {
+def _clarify(
+    state: BankingState,
+    question: str,
+    tool_results: list[ToolResult] | None = None,
+) -> dict[str, Any]:
+    update: dict[str, Any] = {
         "workflow_status": WorkflowStatus.AWAITING_CLARIFICATION,
         "workflow_step": (state.get("workflow_step") or 0) + 1,
         "pending_clarification_question": question,
         "final_response": question,
     }
+    if tool_results:
+        update["tool_results"] = tool_results
+    return update
 
 
-def _failed(state: BankingState, safe_message: str) -> dict[str, Any]:
-    return {
+def _failed(
+    state: BankingState,
+    safe_message: str,
+    tool_results: list[ToolResult] | None = None,
+) -> dict[str, Any]:
+    update: dict[str, Any] = {
         "workflow_status": WorkflowStatus.FAILED,
         "workflow_step": (state.get("workflow_step") or 0) + 1,
         "error_info": {"code": "AGENT_ERROR"},
@@ -210,6 +320,9 @@ def _failed(state: BankingState, safe_message: str) -> dict[str, Any]:
             "Please try again later."
         ),
     }
+    if tool_results:
+        update["tool_results"] = tool_results
+    return update
 
 
 def _safe_message(exc: Exception) -> str:

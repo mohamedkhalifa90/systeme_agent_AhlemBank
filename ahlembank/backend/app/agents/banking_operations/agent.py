@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from typing import Any
 
 from app.agents.auth import require_customer_agent_context
@@ -32,6 +33,7 @@ from app.agents.banking_operations.prompts import (
     build_synth_user_prompt,
 )
 from app.agents.banking_operations.tools import (
+    TOOL_ARG_SPECS,
     MissingToolArguments,
     friendly_missing_labels,
     validate_tool_call,
@@ -97,18 +99,28 @@ class BankingOperationsAgent:
                 ),
             }
 
-        # --- 2. Validate the proposed call deterministically ---
+        # --- 2. Resolve public beneficiary references, then validate ---
         tool_name = str(plan.get("tool_name") or "").strip()
+        arguments, early, lookup_results = (
+            await self._resolve_entity_references(
+                state, tool_name, plan.get("arguments")
+            )
+        )
+        if early is not None:
+            return early
         try:
-            arguments = validate_tool_call(tool_name, plan.get("arguments"))
+            arguments = validate_tool_call(tool_name, arguments)
         except MissingToolArguments as exc:
             labels = friendly_missing_labels(exc.tool_name, exc.missing)
             return _clarify(
                 state,
                 f"To do that I need the {labels}. Could you provide it?",
+                tool_results=lookup_results,
             )
         except (ValidationError, AppException) as exc:
-            return _failed(state, _safe_message(exc))
+            return _failed(
+                state, _safe_message(exc), tool_results=lookup_results
+            )
 
         # --- 3. Invoke through the MCP adapter (request-scoped JWT) ---
         try:
@@ -123,7 +135,7 @@ class BankingOperationsAgent:
             if not result.is_error
             else WorkflowStatus.FAILED,
             "workflow_step": (state.get("workflow_step") or 0) + 1,
-            "tool_results": [result],
+            "tool_results": [*lookup_results, result],
         }
 
         if result.is_error:
@@ -164,6 +176,123 @@ class BankingOperationsAgent:
 
         update["final_response"] = answer.strip()
         return update
+
+    async def _resolve_entity_references(
+        self,
+        state: BankingState,
+        tool_name: str,
+        raw_arguments: Any,
+    ) -> tuple[Any, dict[str, Any] | None, list[Any]]:
+        """Resolve public entity references to internal UUIDs.
+
+        Customers refer to beneficiaries by name/account number and to
+        accounts by account number; the write tools require internal
+        UUIDs. When a uuid-typed reference argument is not itself a
+        UUID, look it up via the matching read-only catalog tool
+        (``get_beneficiaries`` / ``get_accounts``). The MCP server scopes
+        results to the JWT-authenticated customer; identity fields are
+        never taken from the LLM.
+
+        Returns ``(arguments, early_response, lookup_results)`` — same
+        contract as the Account Intelligence resolver.
+        """
+        if not isinstance(raw_arguments, dict):
+            return raw_arguments, None, []
+        arg_specs = {a.name: a for a in TOOL_ARG_SPECS.get(tool_name, ())}
+        resolved = dict(raw_arguments)
+        lookup_results: list[Any] = []
+
+        for arg_name, lookup_tool, matcher, entity in _REFERENCE_LOOKUPS:
+            spec = arg_specs.get(arg_name)
+            if spec is None or spec.kind != "uuid":
+                continue
+            value = resolved.get(arg_name)
+            if value in (None, ""):
+                continue
+            try:
+                uuid.UUID(str(value).strip())
+            except (ValueError, AttributeError, TypeError):
+                pass
+            else:
+                continue  # already an internal UUID — no lookup needed
+
+            lookup = await self._adapter.invoke(lookup_tool, {})
+            lookup_results.append(lookup)
+            if lookup.is_error:
+                return None, _failed(
+                    state,
+                    f"I couldn't retrieve your {entity}s to resolve "
+                    "that reference. Please try again.",
+                    tool_results=lookup_results,
+                ), lookup_results
+
+            matches = matcher(lookup, value)
+            if not matches:
+                return None, _clarify(
+                    state,
+                    f"I couldn't find a {entity} matching \"{value}\". "
+                    "Please check the reference or ask me to list your "
+                    f"{entity}s.",
+                    tool_results=lookup_results,
+                ), lookup_results
+            if len(matches) > 1:
+                return None, _clarify(
+                    state,
+                    f"More than one of your {entity}s matches that "
+                    "reference. Please specify it more precisely.",
+                    tool_results=lookup_results,
+                ), lookup_results
+
+            resolved[arg_name] = matches[0]
+
+        return resolved, None, lookup_results
+
+
+def _match_beneficiaries(lookup, reference: Any) -> list[str]:
+    """Exact case-insensitive name/account_number matches → UUIDs."""
+    structured = (lookup.raw or {}).get("structured") or {}
+    items = structured.get("items")
+    if not isinstance(items, list):
+        return []
+    wanted = str(reference).strip().upper()
+    ids = [
+        str(item["id"])
+        for item in items
+        if isinstance(item, dict)
+        and item.get("id") is not None
+        and wanted
+        in {
+            str(item.get("name") or "").strip().upper(),
+            str(item.get("account_number") or "").strip().upper(),
+        }
+    ]
+    return list(dict.fromkeys(ids))
+
+
+def _match_account_numbers(lookup, reference: Any) -> list[str]:
+    """Exact case-insensitive account_number matches → UUIDs."""
+    structured = (lookup.raw or {}).get("structured") or {}
+    items = structured.get("items")
+    if not isinstance(items, list):
+        return []
+    wanted = str(reference).strip().upper()
+    ids = [
+        str(item["id"])
+        for item in items
+        if isinstance(item, dict)
+        and item.get("id") is not None
+        and str(item.get("account_number") or "").strip().upper() == wanted
+    ]
+    return list(dict.fromkeys(ids))
+
+
+# (argument name, lookup tool, matcher, entity label for messages)
+_REFERENCE_LOOKUPS = (
+    ("beneficiary_id", "get_beneficiaries", _match_beneficiaries,
+     "beneficiary"),
+    ("source_account_id", "get_accounts", _match_account_numbers,
+     "account"),
+)
 
 
 def _transfer_reference(result) -> dict[str, Any]:
@@ -222,17 +351,28 @@ def _extract_user_request(state: BankingState) -> str:
     return ""
 
 
-def _clarify(state: BankingState, question: str) -> dict[str, Any]:
-    return {
+def _clarify(
+    state: BankingState,
+    question: str,
+    tool_results: list[Any] | None = None,
+) -> dict[str, Any]:
+    update: dict[str, Any] = {
         "workflow_status": WorkflowStatus.AWAITING_CLARIFICATION,
         "workflow_step": (state.get("workflow_step") or 0) + 1,
         "pending_clarification_question": question,
         "final_response": question,
     }
+    if tool_results:
+        update["tool_results"] = tool_results
+    return update
 
 
-def _failed(state: BankingState, safe_message: str) -> dict[str, Any]:
-    return {
+def _failed(
+    state: BankingState,
+    safe_message: str,
+    tool_results: list[Any] | None = None,
+) -> dict[str, Any]:
+    update: dict[str, Any] = {
         "workflow_status": WorkflowStatus.FAILED,
         "workflow_step": (state.get("workflow_step") or 0) + 1,
         "error_info": {"code": "AGENT_ERROR"},
@@ -242,6 +382,9 @@ def _failed(state: BankingState, safe_message: str) -> dict[str, Any]:
             "Please try again or check the details provided."
         ),
     }
+    if tool_results:
+        update["tool_results"] = tool_results
+    return update
 
 
 def _safe_message(exc: Exception) -> str:

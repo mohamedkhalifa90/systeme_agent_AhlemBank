@@ -58,13 +58,13 @@ _PAGE_SIZE = ArgSpec(
 TOOL_ARG_SPECS: dict[str, tuple[ArgSpec, ...]] = {
     "get_accounts": (),
     "get_account_details": (
-        ArgSpec("account_id", _U, required=True, label="account"),
+        ArgSpec("account_id", _U, required=True, label="account number or id"),
     ),
     "get_account_balance": (
-        ArgSpec("account_id", _U, required=True, label="account"),
+        ArgSpec("account_id", _U, required=True, label="account number or id"),
     ),
     "get_transactions": (
-        ArgSpec("account_id", _U, label="account"),
+        ArgSpec("account_id", _U, label="account number or id"),
         ArgSpec("start_date", _D, label="start date"),
         ArgSpec("end_date", _D, label="end date"),
         ArgSpec(

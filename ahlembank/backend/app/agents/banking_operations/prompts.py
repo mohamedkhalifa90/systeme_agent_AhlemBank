@@ -62,6 +62,25 @@ create_dispute only SUBMIT requests pending administrator approval. \
 You may explain this if the customer asks, but never claim an operation \
 has already been approved or executed.
 
+Reference rules:
+- A beneficiary reference does NOT need to be a UUID: if the customer \
+names a saved beneficiary (e.g. "vers Sami Ben Ali") or gives its \
+account number, put that reference AS-IS in "beneficiary_id" — the \
+system resolves it deterministically. Only choose "clarify" when NO \
+beneficiary reference was given at all.
+- The same applies to "source_account_id": an account number such as \
+"TN-E2E-CHK-001" may be passed as-is; the system resolves it. Clarify \
+only when no source account was mentioned.
+- NEVER invent UUIDs or account numbers — pass through exactly what the \
+customer said.
+
+Examples:
+- "Virement de 100 TND depuis TN-E2E-CHK-001 vers Sami Ben Ali" → \
+tool_call prepare_transfer, source_account_id="TN-E2E-CHK-001", \
+beneficiary_id="Sami Ben Ali", amount="100.00"
+- "Cancel transfer <uuid>" → tool_call cancel_transfer, \
+transfer_id="<uuid>"
+
 Available operation tools (you may ONLY use these):
 {catalog}
 

@@ -24,6 +24,13 @@ from app.core.constants import OPENAPI_TAGS
 from app.core.database import reset_engine
 from app.core.logging import configure_logging
 
+# Register every SQLAlchemy model before the app serves requests. String
+# relationships (e.g. Customer.conversations -> "Conversation") can only be
+# resolved by the mapper if app.memory.short_term.models has been imported —
+# without this, the first ORM query (e.g. /auth/login) fails with
+# InvalidRequestError: failed to locate a name.
+import app.core.model_registry  # noqa: F401,E402
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:

@@ -331,12 +331,15 @@ def test_unsupported_filter_rejected():
     assert client.calls == []
 
 
-def test_malformed_uuid_rejected():
+def test_unresolvable_account_reference_clarifies():
+    """A non-UUID account_id is treated as a possible public account
+    number: the agent looks it up via get_accounts and clarifies when
+    nothing matches, instead of failing validation outright."""
     agent, client, _ = _agent(
         plan=_plan("get_account_details", {"account_id": "not-a-uuid"}))
     out = _run(agent, "account details")
-    assert out["workflow_status"] == WorkflowStatus.FAILED
-    assert client.calls == []
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert [c["name"] for c in client.calls] == ["get_accounts"]
 
 
 def test_invalid_enum_rejected():
@@ -489,3 +492,125 @@ def test_subgraph_executes_end_to_end():
     out = asyncio.run(main())
     assert out["workflow_status"] == WorkflowStatus.COMPLETED
     assert client.calls[0]["name"] == "get_accounts"
+
+
+# ---------- Plan-prompt routing regression (post-E2E clarify bug) ----------
+
+
+def test_plan_prompt_routes_general_account_requests_to_get_accounts():
+    """The planner must map plural/general account questions to the
+    zero-argument get_accounts tool instead of asking for account_id."""
+    from app.agents.account_intelligence.prompts import PLAN_SYSTEM
+
+    assert "get_accounts" in PLAN_SYSTEM
+    assert "NO arguments" in PLAN_SYSTEM
+    # Catalog line for the zero-arg tool is advertised to the planner.
+    assert "get_accounts(no arguments)" in PLAN_SYSTEM
+    # Explicit guard against the observed failure mode.
+    assert "Do NOT ask for an account_id" in PLAN_SYSTEM
+
+
+def test_validate_tool_call_accepts_empty_arguments_for_get_accounts():
+    """Deterministic layer must accept the zero-arg plan the prompt now
+    instructs the LLM to emit for general account requests."""
+    for raw in (None, {}, {"arguments": {}}.get("arguments")):
+        assert validate_tool_call("get_accounts", raw) == {}
+
+
+# ---------- Public account-number resolution ----------
+
+ACCOUNTS_PAYLOAD = {
+    "is_error": False,
+    "content": [{"type": "text", "text": "accounts"}],
+    "structured": {
+        "items": [
+            {"id": ACC_ID, "account_number": "TN-E2E-CHK-001",
+             "account_type": "CHECKING", "currency": "TND",
+             "balance": "5000.00", "status": "ACTIVE"},
+            {"id": str(uuid.uuid4()), "account_number": "TN-E2E-SAV-001",
+             "account_type": "SAVINGS", "currency": "TND",
+             "balance": "12000.00", "status": "ACTIVE"},
+        ],
+        "total": 2,
+    },
+    "request_id": "r3",
+}
+
+
+def _balance_by_number_plan():
+    return _plan("get_account_balance",
+                 {"account_id": "tn-e2e-chk-001"})  # case-insensitive
+
+
+def test_account_number_resolves_to_uuid_and_completes():
+    agent, client, _ = _agent(
+        plan=_balance_by_number_plan(),
+        payloads={"get_accounts": ACCOUNTS_PAYLOAD,
+                  "get_account_balance": BALANCE_PAYLOAD})
+    out = _run(agent, "quel est le solde de TN-E2E-CHK-001 ?")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    names = [c["name"] for c in client.calls]
+    assert names == ["get_accounts", "get_account_balance"]
+    assert client.calls[1]["arguments"] == {"account_id": ACC_ID}
+    # lookup ToolResult is merged into state for transparency
+    assert [t.tool_name for t in out["tool_results"]] == [
+        "get_accounts", "get_account_balance"]
+
+
+def test_account_number_resolution_precedes_detail_call():
+    agent, client, _ = _agent(
+        plan=_balance_by_number_plan(),
+        payloads={"get_accounts": ACCOUNTS_PAYLOAD,
+                  "get_account_balance": BALANCE_PAYLOAD})
+    _run(agent, "balance of TN-E2E-CHK-001")
+    assert client.calls[0]["name"] == "get_accounts"
+    assert client.calls[0]["arguments"] == {}
+    assert client.calls[1]["name"] == "get_account_balance"
+
+
+def test_unknown_account_number_asks_clarification():
+    agent, client, _ = _agent(
+        plan=_plan("get_account_balance",
+                   {"account_id": "TN-E2E-NOPE-999"}),
+        payloads={"get_accounts": ACCOUNTS_PAYLOAD})
+    out = _run(agent, "balance of TN-E2E-NOPE-999")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "TN-E2E-NOPE-999" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_accounts"]
+
+
+def test_ambiguous_account_reference_fails_closed():
+    dup = {"id": str(uuid.uuid4()), "account_number": "TN-E2E-CHK-001"}
+    payload = {"is_error": False, "content": [],
+               "structured": {"items": [
+                   {"id": ACC_ID, "account_number": "TN-E2E-CHK-001"},
+                   dup], "total": 2}}
+    agent, client, _ = _agent(
+        plan=_plan("get_account_balance",
+                   {"account_id": "TN-E2E-CHK-001"}),
+        payloads={"get_accounts": payload})
+    out = _run(agent, "balance of TN-E2E-CHK-001")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "More than one" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_accounts"]
+
+
+def test_valid_uuid_skips_resolution():
+    agent, client, _ = _agent(
+        plan=_plan("get_account_balance", {"account_id": ACC_ID}),
+        payloads={"get_account_balance": BALANCE_PAYLOAD})
+    out = _run(agent, "balance of account " + ACC_ID)
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert [c["name"] for c in client.calls] == ["get_account_balance"]
+    assert client.calls[0]["arguments"] == {"account_id": ACC_ID}
+
+
+def test_account_details_also_resolves_account_number():
+    agent, client, _ = _agent(
+        plan=_plan("get_account_details",
+                   {"account_id": "TN-E2E-CHK-001"}),
+        payloads={"get_accounts": ACCOUNTS_PAYLOAD})
+    out = _run(agent, "details of TN-E2E-CHK-001")
+    names = [c["name"] for c in client.calls]
+    assert names == ["get_accounts", "get_account_details"]
+    assert client.calls[1]["arguments"] == {"account_id": ACC_ID}
