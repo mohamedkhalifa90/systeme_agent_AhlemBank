@@ -26,6 +26,7 @@ import uuid
 from typing import Any
 
 from app.agents.auth import require_customer_agent_context
+from app.agents.diag import log_stage, mask_value, prompt_digest
 from app.agents.banking_operations.prompts import (
     PLAN_SYSTEM,
     SYNTH_SYSTEM,
@@ -40,6 +41,11 @@ from app.agents.banking_operations.tools import (
 )
 from app.agents.llm import LLMError
 from app.agents.mcp_adapter import AgentMcpToolAdapter
+from app.agents.pending_operation import (
+    build_pending_update,
+    clear_pending_update,
+    get_pending_operation,
+)
 from app.agents.state import BankingState, WorkflowStatus
 from app.core.exceptions import AppException, ValidationError
 from app.mcp.client import McpClientError
@@ -69,22 +75,45 @@ class BankingOperationsAgent:
             )
 
         # --- 1. Plan (LLM proposes; code disposes) ---
+        plan_user = build_plan_user_prompt(user_request)
+        log_stage(
+            "BANKING_PLAN_REQUEST",
+            plan_system_sha=prompt_digest(PLAN_SYSTEM)["sha"],
+            plan_system_has_partial_args_instruction=(
+                "already supplied" in PLAN_SYSTEM
+            ),
+            user_prompt=prompt_digest(plan_user),
+        )
         try:
             plan = await self._llm.complete_json(
-                system=PLAN_SYSTEM, user=build_plan_user_prompt(user_request)
+                system=PLAN_SYSTEM, user=plan_user
             )
         except LLMError as exc:
             return _failed(state, exc.message)
 
         action = str(plan.get("action") or "").strip().lower()
+        log_stage(
+            "BANKING_PLAN_RESPONSE",
+            action=action,
+            tool_name=plan.get("tool_name"),
+            arguments=mask_value(plan.get("arguments")),
+            clarification_question=mask_value(
+                plan.get("clarification_question")
+            ),
+            response=mask_value(plan.get("response")),
+            raw_plan_keys=sorted(plan.keys()),
+        )
 
         if action == "clarify":
             question = str(plan.get("clarification_question") or "").strip()
-            return _clarify(
-                state,
-                question
-                or "Could you provide a bit more detail about the operation?",
-            )
+            return {
+                **_clarify(
+                    state,
+                    question
+                    or "Could you provide a bit more detail about the operation?",
+                ),
+                **_pending_for_plan(state, plan),
+            }
 
         if action == "decline" or action not in ("tool_call", "clarify"):
             response = str(plan.get("response") or "").strip()
@@ -97,38 +126,80 @@ class BankingOperationsAgent:
                     "cancel transfers, request card changes, or open "
                     "disputes. What would you like to do?"
                 ),
+                **clear_pending_update(),
             }
 
         # --- 2. Resolve public beneficiary references, then validate ---
         tool_name = str(plan.get("tool_name") or "").strip()
-        arguments, early, lookup_results = (
+        raw_arguments = _merge_pending_args(
+            state, tool_name, plan.get("arguments")
+        )
+        log_stage(
+            "ARGUMENT_MERGE",
+            tool_name=tool_name,
+            merged_arguments=mask_value(raw_arguments),
+        )
+        resolved_arguments, early, lookup_results = (
             await self._resolve_entity_references(
-                state, tool_name, plan.get("arguments")
+                state, tool_name, raw_arguments
             )
         )
         if early is not None:
+            # Pre-invocation stop (lookup error / unresolvable reference):
+            # preserve collected progress for the next turn.
+            early.update(
+                _pending_for_args(
+                    state, tool_name, raw_arguments,
+                    question=early.get("pending_clarification_question")
+                    or early.get("final_response"),
+                )
+            )
             return early
         try:
-            arguments = validate_tool_call(tool_name, arguments)
-        except MissingToolArguments as exc:
-            labels = friendly_missing_labels(exc.tool_name, exc.missing)
-            return _clarify(
-                state,
-                f"To do that I need the {labels}. Could you provide it?",
-                tool_results=lookup_results,
+            arguments = validate_tool_call(tool_name, resolved_arguments)
+            log_stage(
+                "TOOL_VALIDATION",
+                tool_name=tool_name,
+                valid=True,
+                validated_arguments=mask_value(arguments),
             )
+        except MissingToolArguments as exc:
+            log_stage(
+                "TOOL_VALIDATION",
+                tool_name=tool_name,
+                valid=False,
+                missing=exc.missing,
+                resolved_arguments=mask_value(resolved_arguments),
+            )
+            labels = friendly_missing_labels(exc.tool_name, exc.missing)
+            question = (
+                f"To do that I need the {labels}. Could you provide it?"
+            )
+            return {
+                **_clarify(state, question, tool_results=lookup_results),
+                **_pending_for_args(
+                    state, tool_name, raw_arguments,
+                    missing_args=exc.missing, question=question,
+                ),
+            }
         except (ValidationError, AppException) as exc:
-            return _failed(
+            failed = _failed(
                 state, _safe_message(exc), tool_results=lookup_results
             )
+            failed.update(_pending_for_args(state, tool_name, raw_arguments))
+            return failed
 
         # --- 3. Invoke through the MCP adapter (request-scoped JWT) ---
         try:
             result = await self._adapter.invoke(tool_name, arguments)
         except McpClientError as exc:
-            return _failed(state, _safe_message(exc))
+            failed = _failed(state, _safe_message(exc))
+            failed.update(_pending_for_args(state, tool_name, raw_arguments))
+            return failed
         except AppException as exc:
-            return _failed(state, _safe_message(exc))
+            failed = _failed(state, _safe_message(exc))
+            failed.update(_pending_for_args(state, tool_name, raw_arguments))
+            return failed
 
         update: dict[str, Any] = {
             "workflow_status": WorkflowStatus.COMPLETED
@@ -136,6 +207,9 @@ class BankingOperationsAgent:
             else WorkflowStatus.FAILED,
             "workflow_step": (state.get("workflow_step") or 0) + 1,
             "tool_results": [*lookup_results, result],
+            # The operation reached the backend — the pending
+            # clarification context is resolved either way.
+            **clear_pending_update(),
         }
 
         if result.is_error:
@@ -360,6 +434,130 @@ def _transfer_reference(result) -> dict[str, Any]:
         update["affected_entity_id"] = str(transfer_id)
     if snapshot:
         update["pending_transfer_snapshot"] = snapshot
+    return update
+
+
+def _spec_arg_names(tool_name: str) -> frozenset[str]:
+    return frozenset(a.name for a in TOOL_ARG_SPECS.get(tool_name, ()))
+
+
+def _filter_spec_args(tool_name: str, raw: Any) -> dict[str, Any]:
+    """Keep only declared spec args — checkpointed/LLM junk never merges."""
+    if not isinstance(raw, dict):
+        return {}
+    names = _spec_arg_names(tool_name)
+    return {k: v for k, v in raw.items() if k in names and v not in (None, "")}
+
+
+def _merge_pending_args(
+    state: BankingState, tool_name: str, raw_arguments: Any
+) -> Any:
+    """Merge checkpointed collected_args with newly planned arguments.
+
+    Only merges when the pending operation has no concrete tool yet
+    (``tool_name`` None — e.g. a clarify plan that omitted it) or targets
+    the SAME tool — a different concrete tool_name is a topic change and
+    starts clean (the stale pending is cleared on the terminal update).
+    New non-empty arguments override previous ones; empty values never
+    erase collected data. The merged result still goes through entity
+    resolution + validate_tool_call — checkpointed values are never
+    trusted.
+    """
+    pending = get_pending_operation(state)
+    pending_tool = pending.get("tool_name")
+    collected = _filter_spec_args(tool_name, pending.get("collected_args"))
+    if (
+        (pending_tool is not None and pending_tool != tool_name)
+        or not pending.get("collected_args")
+    ):
+        log_stage(
+            "PENDING_OPERATION_UPDATE",
+            merge_skipped=True,
+            pending_tool=pending_tool,
+            planned_tool=tool_name,
+            collected_args=mask_value(collected),
+        )
+        return raw_arguments
+    merged = dict(collected)
+    if not isinstance(raw_arguments, dict):
+        # Malformed plan args keep the strict path — validation rejects.
+        log_stage(
+            "PENDING_OPERATION_UPDATE",
+            merge_skipped=True,
+            reason="malformed_plan_arguments",
+            pending_tool=pending_tool,
+            planned_tool=tool_name,
+        )
+        return raw_arguments
+    # Fresh non-empty values win; empty/None never erase collected data.
+    # Unknown keys are preserved so validate_tool_call still rejects them.
+    for key, value in raw_arguments.items():
+        if value not in (None, ""):
+            merged[key] = value
+    log_stage(
+        "PENDING_OPERATION_UPDATE",
+        merge_skipped=False,
+        pending_tool=pending_tool,
+        planned_tool=tool_name,
+        collected_args=mask_value(collected),
+        fresh_arguments=mask_value(raw_arguments),
+        merged_arguments=mask_value(merged),
+    )
+    return merged
+
+
+def _pending_for_args(
+    state: BankingState,
+    tool_name: str,
+    raw_arguments: Any,
+    *,
+    missing_args: list[str] | None = None,
+    question: str | None = None,
+) -> dict[str, Any]:
+    """Pending-operation update for a tool_call that stopped early."""
+    update = build_pending_update(
+        state,
+        intent=state.get("detected_intent"),
+        target_agent="banking_operations",
+        tool_name=tool_name or None,
+        collected_args=_filter_spec_args(tool_name, raw_arguments),
+        missing_args=missing_args,
+        question=question,
+    )
+    log_stage(
+        "PENDING_OPERATION_UPDATE",
+        source="tool_call_early_stop",
+        pending_operation=mask_value(update.get("pending_operation")),
+        question=mask_value(question),
+    )
+    return update
+
+
+def _pending_for_plan(state: BankingState, plan: dict) -> dict[str, Any]:
+    """Pending-operation update for an LLM 'clarify' plan."""
+    tool_name = str(plan.get("tool_name") or "").strip() or None
+    args = plan.get("arguments") if isinstance(plan.get("arguments"), dict) else {}
+    missing: list[str] | None = None
+    if tool_name:
+        specs = {a.name: a for a in TOOL_ARG_SPECS.get(tool_name, ())}
+        missing = [
+            name for name, spec in specs.items()
+            if spec.required and args.get(name) in (None, "")
+        ]
+    update = build_pending_update(
+        state,
+        intent=state.get("detected_intent"),
+        target_agent="banking_operations",
+        tool_name=tool_name,
+        collected_args=_filter_spec_args(tool_name, args),
+        missing_args=missing,
+        question=str(plan.get("clarification_question") or "").strip() or None,
+    )
+    log_stage(
+        "PENDING_OPERATION_UPDATE",
+        source="clarify_plan",
+        pending_operation=mask_value(update.get("pending_operation")),
+    )
     return update
 
 

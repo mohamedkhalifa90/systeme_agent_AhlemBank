@@ -18,6 +18,7 @@ from app.banking.transfers.router import (
     beneficiaries_router,
     router as transfers_router,
 )
+from app.memory.short_term.router import router as conversations_router
 
 api_router = APIRouter()
 
@@ -34,3 +35,6 @@ api_router.include_router(cards_router)
 api_router.include_router(disputes_router)
 api_router.include_router(approvals_router)
 api_router.include_router(audit_router)
+
+# Conversation & memory (Phase 7)
+api_router.include_router(conversations_router)

@@ -48,8 +48,12 @@ must state the amount explicitly. Monetary amounts are decimal strings \
 like "150.00".
 
 2. "clarify" — required information is missing or ambiguous. Provide \
-"clarification_question" (one short question). You may propose the \
-intended "tool_name".
+"clarification_question" (one short question asking ONLY for the missing \
+information). You may propose the intended "tool_name". \
+IMPORTANT: still provide in "arguments" EVERY parameter the customer has \
+already supplied (amount, source account, beneficiary, reason, etc.) — \
+never omit a known value just because another parameter is missing. \
+Do NOT invent missing values.
 
 3. "decline" — the request is read-only (balances, history, lists — \
 handled by another agent), an admin/approval action, a direct transfer \

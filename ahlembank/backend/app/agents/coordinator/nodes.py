@@ -24,11 +24,19 @@ from langgraph.graph.state import CompiledStateGraph
 
 from app.agents.auth import require_customer_agent_context
 from app.agents.coordinator.classifier import resolve_classification
+from app.agents.diag import log_stage, mask_value
 from app.agents.coordinator.prompts import (
     CLASSIFY_SYSTEM,
     build_classify_user_prompt,
 )
 from app.agents.llm import LLMError
+from app.agents.pending_operation import (
+    as_intent,
+    build_pending_update,
+    clear_pending_update,
+    get_pending_operation,
+    intent_value,
+)
 from app.agents.state import BankingState, WorkflowStatus
 
 logger = logging.getLogger(__name__)
@@ -89,6 +97,117 @@ def classify_node(llm: Any):
 
         cls = resolve_classification(plan)
         detected = cls.intent.value if cls.intent else None
+
+        pending = get_pending_operation(state)
+        pending_agent = pending.get("target_agent")
+        pending_intent = pending.get("intent")
+        cls_intent = intent_value(cls.intent)
+        concrete_change = (
+            cls.kind == "route"
+            and pending_agent
+            and cls.target_agent != pending_agent
+            or (
+                cls.kind == "route"
+                and pending_agent
+                and cls_intent not in (None, "GENERAL", "CLARIFY")
+                and pending_intent not in (None, "GENERAL", "CLARIFY")
+                and cls_intent != pending_intent
+            )
+        )
+        log_stage(
+            "COORDINATOR_CLASSIFICATION",
+            raw_plan=mask_value(plan),
+            cls_kind=cls.kind,
+            cls_intent=cls_intent,
+            cls_target=cls.target_agent,
+            cls_question=mask_value(cls.question),
+            cls_response=mask_value(cls.response),
+            pending_intent=pending_intent,
+            pending_agent=pending_agent,
+            pending_tool=pending.get("tool_name"),
+            pending_collected=mask_value(pending.get("collected_args")),
+            pending_missing=pending.get("missing_args"),
+            deterministic_resume=bool(
+                pending_agent and cls.kind in ("clarify", "failed")
+            ),
+            pending_preserved=bool(
+                pending_agent
+                and cls.kind == "route"
+                and not concrete_change
+            ),
+            pending_cleared=bool(
+                pending_agent and (concrete_change or cls.kind == "unsupported")
+            ),
+        )
+
+        # --- Pending-operation resume (multi-turn clarification) ---
+        # When a previous turn ended awaiting clarification, an ambiguous
+        # classifier outcome must NOT destroy the pending workflow: resume
+        # the recorded route deterministically. A confident route to a
+        # DIFFERENT agent/intent is a topic change and clears the pending
+        # operation; the same route keeps it so the specialist can merge
+        # previously collected arguments.
+        if pending_agent:
+            if cls.kind in ("clarify", "failed"):
+                # Ambiguous outcome — resume the pending workflow
+                # deterministically; never erase context on ambiguity.
+                return {
+                    "workflow_status": WorkflowStatus.ROUTED,
+                    "workflow_step": step,
+                    "detected_intent": as_intent(pending.get("intent")),
+                    "selected_agent": pending_agent,
+                    # pending_operation intentionally untouched — the
+                    # checkpoint retains it for the specialist to merge.
+                }
+            if cls.kind == "route":
+                pending_intent = pending.get("intent")
+                cls_intent = intent_value(cls.intent)
+                # An unasserted intent (null/GENERAL/CLARIFY) or one equal
+                # to the pending intent is NOT a topic change — real LLMs
+                # often omit intent on short clarification replies.
+                concrete_change = (
+                    cls_intent not in (None, "GENERAL", "CLARIFY")
+                    and pending_intent not in (None, "GENERAL", "CLARIFY")
+                    and cls_intent != pending_intent
+                )
+                if cls.target_agent != pending_agent or concrete_change:
+                    # Confident different workflow → topic change.
+                    return {
+                        "workflow_status": WorkflowStatus.ROUTED,
+                        "workflow_step": step,
+                        "detected_intent": detected,
+                        "selected_agent": cls.target_agent,
+                        **clear_pending_update(),
+                    }
+                # Same agent, intent unasserted or matching → preserve the
+                # pending intent deterministically.
+                return {
+                    "workflow_status": WorkflowStatus.ROUTED,
+                    "workflow_step": step,
+                    "detected_intent": (
+                        as_intent(pending_intent) or cls.intent
+                    ),
+                    "selected_agent": pending_agent,
+                }
+            if cls.kind == "unsupported":
+                return {
+                    "workflow_status": WorkflowStatus.COMPLETED,
+                    "workflow_step": step,
+                    "detected_intent": detected,
+                    "final_response": cls.response,
+                    **clear_pending_update(),
+                }
+        elif pending and cls.kind == "clarify":
+            # Pending context without a routable target — keep it and
+            # refresh only the question; never erase on ambiguity.
+            return {
+                "workflow_status": WorkflowStatus.AWAITING_CLARIFICATION,
+                "workflow_step": step,
+                "detected_intent": detected,
+                "pending_clarification_question": cls.question,
+                "final_response": cls.question,
+                **build_pending_update(state, question=cls.question),
+            }
 
         if cls.kind == "route":
             return {

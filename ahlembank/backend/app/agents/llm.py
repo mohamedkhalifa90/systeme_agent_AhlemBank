@@ -17,6 +17,7 @@ import json
 import logging
 from typing import Any
 
+from app.agents.diag import log_stage, mask_text, prompt_digest
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppException, ServiceUnavailableError
 
@@ -106,6 +107,21 @@ class GroqLLMClient:
             raise LLMResponseError("Empty response from language model.") from exc
         if not text.strip():
             raise LLMResponseError("Empty response from language model.")
+        choice = response.choices[0] if response.choices else None
+        finish_reason = getattr(choice, "finish_reason", None)
+        log_stage(
+            "LLM_CALL",
+            model=self._model,
+            json_mode=json_mode,
+            max_tokens=max_tokens,
+            system_sha=prompt_digest(system)["sha"],
+            system_len=len(system),
+            finish_reason=finish_reason,
+            truncated=(finish_reason == "length"),
+            content_len=len(text),
+            content_sha=prompt_digest(text)["sha"],
+            content_preview=mask_text(text[:400]),
+        )
         return text
 
     async def complete_json(

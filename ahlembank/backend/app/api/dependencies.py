@@ -14,6 +14,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.agents.auth import AgentAuthContext
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenError, UnauthorizedError
@@ -102,6 +103,40 @@ def get_current_customer_id(
     return current_user.customer_id
 
 
+def get_agent_auth_context(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)
+    ],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[Session, Depends(get_db)],
+) -> AgentAuthContext:
+    """Build the request-scoped AgentAuthContext for agent invocations.
+
+    Verifies the Bearer JWT, resolves identity from the database (role,
+    is_active, customer), enforces the BANKING_CLIENT customer gate, and
+    carries the raw access token for request-scoped MCP calls. The token
+    is never persisted — it lives only in the returned context.
+    """
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise UnauthorizedError("Authentication credentials are missing.")
+    claims = decode_access_token(credentials.credentials, settings)
+    user_ctx = resolve_current_user_context(claims, db)
+    if (
+        user_ctx.role != RoleName.BANKING_CLIENT.value
+        or user_ctx.customer_id is None
+    ):
+        raise ForbiddenError(
+            "Access is restricted to authenticated retail customers."
+        )
+    return AgentAuthContext(
+        user_id=user_ctx.user_id,
+        role=user_ctx.role,
+        access_token=credentials.credentials,
+        customer_id=user_ctx.customer_id,
+        pdi=user_ctx.pdi,
+    )
+
+
 def get_current_banking_admin(
     current_user: Annotated[CurrentUserContext, Depends(get_current_user)],
 ) -> CurrentUserContext:
@@ -120,14 +155,17 @@ AppSettings = Annotated[Settings, Depends(get_settings)]
 CurrentUser = Annotated[CurrentUserContext, Depends(get_current_user)]
 CurrentCustomerId = Annotated[uuid.UUID, Depends(get_current_customer_id)]
 CurrentBankingAdmin = Annotated[CurrentUserContext, Depends(get_current_banking_admin)]
+CurrentAgentAuth = Annotated[AgentAuthContext, Depends(get_agent_auth_context)]
 
 __all__ = [
     "AppSettings",
+    "CurrentAgentAuth",
     "CurrentBankingAdmin",
     "CurrentCustomerId",
     "CurrentUser",
     "CurrentUserContext",
     "DbSession",
+    "get_agent_auth_context",
     "get_current_banking_admin",
     "get_current_customer_id",
     "get_current_user",

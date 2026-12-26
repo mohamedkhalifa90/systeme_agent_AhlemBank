@@ -614,3 +614,165 @@ def test_account_details_also_resolves_account_number():
     names = [c["name"] for c in client.calls]
     assert names == ["get_accounts", "get_account_details"]
     assert client.calls[1]["arguments"] == {"account_id": ACC_ID}
+
+
+# ---------- Transfer reference resolution (deictic/ordinal) ----------
+
+TRF_ID = str(uuid.uuid4())
+TRF_ID_2 = str(uuid.uuid4())
+TRF_DETAIL_PAYLOAD = {
+    "is_error": False,
+    "content": [{"type": "text", "text": "transfer detail"}],
+    "structured": {"id": TRF_ID, "status": "PENDING_CLIENT_CONFIRMATION",
+                   "amount": "200.00", "currency": "TND"},
+    "request_id": "td1",
+}
+
+
+def _trf_item(tid, status="PENDING_CLIENT_CONFIRMATION", ts="2026-12-26T00:00:00+00:00"):
+    return {"id": tid, "status": status, "amount": "200.00",
+            "currency": "TND", "created_at": ts}
+
+
+def _transfers_payload(items):
+    return {
+        "is_error": False,
+        "content": [{"type": "text", "text": "transfers"}],
+        "structured": {"items": items, "total": len(items),
+                       "page": 1, "page_size": 20, "total_pages": 1},
+        "request_id": "tl1",
+    }
+
+
+def test_latest_transfer_reference_resolves_to_uuid():
+    agent, client, _ = _agent(
+        plan=_plan("get_transfer_details",
+                   {"transfer_id": "mon dernier virement"}),
+        payloads={
+            "get_transfers": _transfers_payload([
+                _trf_item(TRF_ID, ts="2026-12-26T01:00:00+00:00"),
+                _trf_item(TRF_ID_2, status="EXECUTED",
+                          ts="2026-12-25T01:00:00+00:00"),
+            ]),
+            "get_transfer_details": TRF_DETAIL_PAYLOAD,
+        })
+    out = _run(agent, "quel est le statut de mon dernier virement ?")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    names = [c["name"] for c in client.calls]
+    assert names == ["get_transfers", "get_transfer_details"]
+    # newest-first ordering → first item wins deterministically
+    assert client.calls[1]["arguments"] == {"transfer_id": TRF_ID}
+    # lookup ToolResult merged for transparency
+    assert [t.tool_name for t in out["tool_results"]] == [
+        "get_transfers", "get_transfer_details"]
+
+
+def test_pending_transfer_reference_filters_by_status():
+    agent, client, _ = _agent(
+        plan=_plan("get_transfer_details",
+                   {"transfer_id": "mon virement en attente"}),
+        payloads={
+            "get_transfers": _transfers_payload([_trf_item(TRF_ID)]),
+            "get_transfer_details": TRF_DETAIL_PAYLOAD,
+        })
+    out = _run(agent,
+               "où en est mon virement en attente de confirmation ?")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert client.calls[0]["name"] == "get_transfers"
+    assert client.calls[0]["arguments"] == {
+        "status": "PENDING_CLIENT_CONFIRMATION"}
+    assert client.calls[1]["arguments"] == {"transfer_id": TRF_ID}
+
+
+def test_single_pending_transfer_resolves_without_latest_wording():
+    agent, client, _ = _agent(
+        plan=_plan("get_transfer_details",
+                   {"transfer_id": "le virement en attente"}),
+        payloads={
+            "get_transfers": _transfers_payload([_trf_item(TRF_ID)]),
+            "get_transfer_details": TRF_DETAIL_PAYLOAD,
+        })
+    out = _run(agent, "statut du virement en attente de confirmation")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert client.calls[1]["arguments"] == {"transfer_id": TRF_ID}
+
+
+def test_multiple_pending_transfers_without_latest_clarifies():
+    agent, client, _ = _agent(
+        plan=_plan("get_transfer_details",
+                   {"transfer_id": "mon virement en attente"}),
+        payloads={
+            "get_transfers": _transfers_payload([
+                _trf_item(TRF_ID), _trf_item(TRF_ID_2),
+            ]),
+        })
+    out = _run(agent, "mon virement en attente de confirmation")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "several transfers" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_transfers"]
+
+
+def test_latest_pending_transfer_resolves_among_several():
+    agent, client, _ = _agent(
+        plan=_plan("get_transfer_details",
+                   {"transfer_id": "mon dernier virement en attente"}),
+        payloads={
+            "get_transfers": _transfers_payload([
+                _trf_item(TRF_ID, ts="2026-12-26T02:00:00+00:00"),
+                _trf_item(TRF_ID_2, ts="2026-12-26T01:00:00+00:00"),
+            ]),
+            "get_transfer_details": TRF_DETAIL_PAYLOAD,
+        })
+    out = _run(agent,
+               "le statut de mon dernier virement en attente")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert client.calls[0]["arguments"] == {
+        "status": "PENDING_CLIENT_CONFIRMATION"}
+    assert client.calls[1]["arguments"] == {"transfer_id": TRF_ID}
+
+
+def test_no_matching_transfer_clarifies():
+    agent, client, _ = _agent(
+        plan=_plan("get_transfer_details",
+                   {"transfer_id": "mon dernier virement"}),
+        payloads={"get_transfers": _transfers_payload([])})
+    out = _run(agent, "statut de mon dernier virement")
+    assert out["workflow_status"] == WorkflowStatus.AWAITING_CLARIFICATION
+    assert "couldn't find a transfer" in out["final_response"]
+    assert [c["name"] for c in client.calls] == ["get_transfers"]
+
+
+def test_valid_transfer_uuid_skips_resolution():
+    agent, client, _ = _agent(
+        plan=_plan("get_transfer_details", {"transfer_id": TRF_ID}),
+        payloads={"get_transfer_details": TRF_DETAIL_PAYLOAD})
+    out = _run(agent, "details of transfer " + TRF_ID)
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert [c["name"] for c in client.calls] == ["get_transfer_details"]
+    assert client.calls[0]["arguments"] == {"transfer_id": TRF_ID}
+
+
+def test_transfer_lookup_error_fails_safely():
+    payload = {"is_error": True,
+               "content": [{"type": "text", "text": "boom"}],
+               "structured": {}}
+    agent, client, _ = _agent(
+        plan=_plan("get_transfer_details",
+                   {"transfer_id": "mon dernier virement"}),
+        payloads={"get_transfers": payload})
+    out = _run(agent, "statut de mon dernier virement")
+    assert out["workflow_status"] == WorkflowStatus.FAILED
+    assert [c["name"] for c in client.calls] == ["get_transfers"]
+
+
+def test_account_reference_resolution_unaffected():
+    """Existing account-number resolution still runs before transfers."""
+    agent, client, _ = _agent(
+        plan=_plan("get_account_balance",
+                   {"account_id": "TN-E2E-CHK-001"}),
+        payloads={"get_accounts": ACCOUNTS_PAYLOAD,
+                  "get_account_balance": BALANCE_PAYLOAD})
+    out = _run(agent, "solde de TN-E2E-CHK-001")
+    assert out["workflow_status"] == WorkflowStatus.COMPLETED
+    assert [c["name"] for c in client.calls] == [
+        "get_accounts", "get_account_balance"]

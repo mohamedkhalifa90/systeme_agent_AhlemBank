@@ -16,6 +16,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.agents.checkpoints import (
+    start_agent_checkpointer,
+    stop_agent_checkpointer,
+)
 from app.api.error_handlers import register_exception_handlers
 from app.api.router import api_router
 from app.api.routes.health import router as health_router
@@ -35,8 +39,16 @@ import app.core.model_registry  # noqa: F401,E402
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and shutdown resources."""
-    yield
-    reset_engine()
+    # One shared agent checkpointer for the whole process: saver.setup()
+    # (DDL) runs once here instead of on every chat message, and the pool
+    # stays open until shutdown. One-shot contexts (tests/scripts) keep
+    # using open_agent_checkpointer() per invocation.
+    await start_agent_checkpointer()
+    try:
+        yield
+    finally:
+        await stop_agent_checkpointer()
+        reset_engine()
 
 
 def create_app() -> FastAPI:

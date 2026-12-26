@@ -42,6 +42,13 @@ You will receive a customer request. Decide ONE of:
 (account_id, transaction_id, beneficiary_id, transfer_id, card_id, \
 dispute_id) is not explicitly present in the conversation, do NOT invent \
 it — choose "clarify" instead.
+Exception: when the customer refers to a transfer WITHOUT giving its \
+UUID ("my last transfer", "the transfer I just prepared", "my transfer \
+pending confirmation", "le virement que je viens de préparer", "le \
+statut du virement précédent"), choose "tool_call" with \
+"get_transfer_details" and pass the customer's reference phrase VERBATIM \
+as the "transfer_id" argument — deterministic code resolves it safely. \
+Never invent a UUID.
 
 2. "clarify" — information required by the chosen tool is missing or \
 ambiguous. Provide "clarification_question" (one short question to the \

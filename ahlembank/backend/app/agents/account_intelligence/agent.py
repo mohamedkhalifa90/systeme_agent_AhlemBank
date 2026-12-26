@@ -40,6 +40,7 @@ from app.agents.auth import require_customer_agent_context
 from app.agents.llm import LLMError
 from app.agents.mcp_adapter import AgentMcpToolAdapter
 from app.agents.state import BankingState, ToolResult, WorkflowStatus
+from app.banking.transfers.models import TransferStatus
 from app.core.exceptions import AppException, ValidationError
 from app.mcp.client import McpClientError
 
@@ -105,6 +106,13 @@ class AccountIntelligenceAgent:
         arguments, early, lookup_results = (
             await self._resolve_account_references(
                 state, tool_name, plan.get("arguments")
+            )
+        )
+        if early is not None:
+            return early
+        arguments, early, lookup_results = (
+            await self._resolve_transfer_references(
+                state, tool_name, arguments, lookup_results
             )
         )
         if early is not None:
@@ -250,6 +258,130 @@ class AccountIntelligenceAgent:
         resolved = dict(raw_arguments)
         resolved["account_id"] = matches[0]
         return resolved, None, lookup_results
+
+    async def _resolve_transfer_references(
+        self,
+        state: BankingState,
+        tool_name: str,
+        raw_arguments: Any,
+        prior_results: list[ToolResult],
+    ) -> tuple[Any, dict[str, Any] | None, list[ToolResult]]:
+        """Resolve natural-language transfer references to a UUID.
+
+        Customers say "my last transfer", "the transfer I just prepared",
+        "my pending transfer" — none carry a UUID. When the planner
+        proposes ``get_transfer_details`` with a non-UUID ``transfer_id``,
+        look the customer's own transfers up via the read-only
+        ``get_transfers`` tool (JWT-scoped — never customer-supplied) and
+        resolve deterministically:
+
+        - pending-confirmation wording → status-filtered listing;
+        - latest/most-recent wording → first item (the repository orders
+          ``created_at DESC, id DESC`` deterministically);
+        - exactly one match → resolved regardless of wording;
+        - zero match or genuine ambiguity → clarify, never guess.
+
+        Returns ``(arguments, early_response, lookup_results)`` with the
+        same contract as ``_resolve_account_references``; the third value
+        includes ``prior_results`` so earlier lookups stay in tool_results.
+        """
+        prior = list(prior_results or [])
+        if tool_name != "get_transfer_details" or not isinstance(
+            raw_arguments, dict
+        ):
+            return raw_arguments, None, prior
+        value = raw_arguments.get("transfer_id")
+        if value in (None, ""):
+            return raw_arguments, None, prior
+        try:
+            uuid.UUID(str(value).strip())
+        except (ValueError, AttributeError, TypeError):
+            pass
+        else:
+            return raw_arguments, None, prior  # already an internal UUID
+
+        haystack = (
+            f"{value} {_extract_user_request(state)}"
+        ).lower()
+        want_pending = any(t in haystack for t in _PENDING_REF_TOKENS)
+        want_latest = any(t in haystack for t in _LATEST_REF_TOKENS)
+
+        lookup_args: dict[str, Any] = {}
+        if want_pending:
+            lookup_args["status"] = TransferStatus.PENDING_CLIENT_CONFIRMATION.value
+        lookup = await self._adapter.invoke("get_transfers", lookup_args)
+        lookups = [*prior, lookup]
+        if lookup.is_error:
+            return None, _failed(
+                state,
+                "I couldn't retrieve your transfers to resolve that "
+                "reference. Please try again.",
+                tool_results=lookups,
+            ), lookups
+
+        items = _transfer_items(lookup)
+        if not items:
+            return None, _clarify(
+                state,
+                "I couldn't find a transfer matching that description. "
+                "Please check the reference or ask me to list your "
+                "transfers.",
+                tool_results=lookups,
+            ), lookups
+        if len(items) == 1:
+            chosen = items[0]
+        elif want_latest:
+            # Deterministic newest-first ordering from the repository.
+            chosen = items[0]
+        else:
+            return None, _clarify(
+                state,
+                "I found several transfers matching that description. "
+                "Could you be more specific — for example the most "
+                "recent one, or one still pending confirmation?",
+                tool_results=lookups,
+            ), lookups
+
+        resolved = dict(raw_arguments)
+        resolved["transfer_id"] = str(chosen["id"])
+        return resolved, None, lookups
+
+
+_PENDING_REF_TOKENS = (
+    "attente",
+    "pending",
+    "confirmation",
+    "en cours",
+)
+
+_LATEST_REF_TOKENS = (
+    "dernier",
+    "dernière",
+    "derniers",
+    "dernieres",
+    "latest",
+    "last",
+    "précédent",
+    "précédente",
+    "precedent",
+    "previous",
+    "recent",
+    "vient de",
+    "just prepared",
+)
+
+
+def _transfer_items(lookup: ToolResult) -> list[dict[str, Any]]:
+    """Transfer item dicts from a get_transfers ToolResult."""
+    structured = (lookup.raw or {}).get("structured") or {}
+    items = structured.get("items")
+    if not isinstance(items, list):
+        return []
+    return [
+        item
+        for item in items
+        if isinstance(item, dict) and item.get("id") is not None
+    ]
 
 
 def _match_account_numbers(lookup: ToolResult, account_ref: Any) -> list[str]:

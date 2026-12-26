@@ -80,6 +80,14 @@ class BankingState(TypedDict, total=False):
     workflow_step: int
     pending_interrupt: dict | None
     pending_clarification_question: str | None
+    # Pending multi-turn operation context (Phase 7.3 fix): preserves the
+    # original request, intent, target agent, intended tool, arguments
+    # collected so far, missing arguments and the last question across
+    # clarification turns. Contains ONLY customer-provided business data
+    # (account numbers, names, amounts) — never tokens or credentials.
+    # Checkpointed arguments are NEVER trusted: they are merged then
+    # re-validated and re-resolved deterministically before any tool call.
+    pending_operation: dict | None
 
     # --- tool results ---
     tool_results: Annotated[list[ToolResult], lambda a, b: a + b]
